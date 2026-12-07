@@ -1087,6 +1087,9 @@ pub struct VerifiedInsertBatch {
     /// deleted.
     #[serde(skip_serializing_if = "is_zero")]
     pub dropped_orphan_album_registrations: usize,
+    /// Leftover album covers that new albums took over with their rows.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub inherited_orphan_album_registrations: usize,
     /// Cache IDs that left the namespace with the album registration they had
     /// no cached object for, when the album took a new member's cover.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -1383,7 +1386,8 @@ fn verify_batch(
         );
     }
     let released = released_album_cache_ids(before, after, expected, covers);
-    let covers = verify_batch_covers(before, after, expected, locationless, removed, covers)?;
+    let (covers, inherited) =
+        verify_batch_covers(before, after, expected, locationless, removed, covers)?;
     ensure!(
         before
             .artwork()
@@ -1432,7 +1436,9 @@ fn verify_batch(
             .filter(|id| !after.artwork().occupied_cache_ids().contains(id))
             .collect(),
         dropped_orphan_album_registrations: orphans.len()
-            - after.artwork().orphan_album_cache_ids().len(),
+            - after.artwork().orphan_album_cache_ids().len()
+            - inherited,
+        inherited_orphan_album_registrations: inherited,
         covers,
         audio_and_artwork_bytes_verified_by_this_check: false,
     })
@@ -1471,6 +1477,23 @@ fn released_album_cache_ids(
         .collect()
 }
 
+/// Whether new album `album` holds the leftover cover of its row. A removal
+/// that empties an album may delete the row and keep its cover token (see
+/// [`ArtworkInventory::orphan_album_cache_ids`]); a new album the phone gives
+/// that row then holds the leftover cover until a member's cover replaces it
+/// (observed after removing every track).
+fn inherited_orphan_cover(before: &Catalog, after: &Catalog, album: &u64, cache: &u32) -> bool {
+    after.albums().values().any(|a| {
+        a.sync_id == *album
+            && !before.albums().contains_key(&a.internal_id)
+            && before
+                .artwork()
+                .orphan_album_cache_ids()
+                .get(&a.internal_id)
+                == Some(cache)
+    })
+}
+
 /// The cover rules of `verify_insert_batch_covered`; prior track registrations
 /// were checked by the caller.
 fn verify_batch_covers(
@@ -1480,7 +1503,7 @@ fn verify_batch_covers(
     locationless: &BTreeSet<u64>,
     removed: &BTreeSet<u64>,
     covers: &BTreeMap<u64, u32>,
-) -> Result<Vec<InsertedCover>> {
+) -> Result<(Vec<InsertedCover>, usize)> {
     let (old, new) = (before.artwork(), after.artwork());
     ensure!(
         covers
@@ -1550,13 +1573,18 @@ fn verify_batch_covers(
             "prior album artwork registration changed"
         );
     }
+    let mut inherited = 0;
     for (album, cache) in new.album_cache_ids() {
+        if old.album_cache_ids().contains_key(album) || takes_member_cover(album, cache) {
+            continue;
+        }
         ensure!(
-            old.album_cache_ids().contains_key(album) || takes_member_cover(album, cache),
+            inherited_orphan_cover(before, after, album, cache),
             "album {album:016x} gained an unplanned cover registration"
         );
+        inherited += 1;
     }
-    Ok(expected
+    let inserted = expected
         .iter()
         .filter_map(|e| {
             covers.get(&e.track_id).map(|cache| InsertedCover {
@@ -1566,7 +1594,8 @@ fn verify_batch_covers(
                 album_cache_id: new.album_cache_ids().get(&e.album_id).copied(),
             })
         })
-        .collect())
+        .collect();
+    Ok((inserted, inherited))
 }
 
 /// Each present target references the existing composer of its name, or the
@@ -2492,6 +2521,51 @@ Line two' WHERE item_pid=2;
             .err()
             .expect("a new orphan registration");
         assert!(format!("{error:#}").contains("lost its album"), "{error:#}");
+    }
+
+    #[test]
+    fn a_new_album_may_take_over_the_leftover_cover_of_its_row() {
+        let a = compilation_source("A", false);
+        let b = compilation_source("B", false);
+        let expected = [
+            compilation_expected(&a, true),
+            compilation_expected(&b, false),
+        ];
+        let none = BTreeSet::new();
+        let ordinary = "UPDATE item SET is_compilation=0 WHERE item_pid=2;";
+        let check = |before: &str, after: &str| {
+            verify_insert_batch_covered(
+                &compilation_state(0, before),
+                &compilation_state_at(2, 13, &format!("{ordinary}{after}")),
+                &expected,
+                &none,
+                &none,
+                &BTreeMap::new(),
+            )
+        };
+        // The batch's new album gets row 131, whose emptied album left cover
+        // 120 behind: no member cover replaces it, so the album keeps it.
+        let leftover = art(&[120], &[(131, 120, 6, 4)]);
+        let verified = check(&leftover, &leftover).unwrap();
+        assert_eq!(verified.inherited_orphan_album_registrations, 1);
+        assert_eq!(verified.dropped_orphan_album_registrations, 0);
+        // Another cover, or a leftover of another row, is still unplanned.
+        for (before, after) in [
+            (
+                art(&[120, 121], &[(131, 120, 6, 4)]),
+                art(&[120, 121], &[(131, 121, 6, 4)]),
+            ),
+            (
+                art(&[120], &[(999, 120, 6, 4)]),
+                art(&[120], &[(999, 120, 6, 4), (131, 120, 6, 4)]),
+            ),
+        ] {
+            let error = check(&before, &after).err().expect("an unplanned cover");
+            assert!(
+                format!("{error:#}").contains("unplanned cover registration"),
+                "{error:#}"
+            );
+        }
     }
 
     #[test]
