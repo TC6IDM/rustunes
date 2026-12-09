@@ -1915,10 +1915,13 @@ of a 65 s Wi-Fi `verify`).
   listing at the start of each connection that reads covers, and ignores
   folders of other sizes. It probes the sizes of that scale, largest first.
   When that listing shows no folder of a cover size, it probes both sets for
-  every cover read over the connection. Folders of both scales refuse every
-  cover read over that connection, and the message asks for a report; `pull`
-  then reads no further cover and says so (the `covers_uncheckable` notice). A
-  kept proof's rendition path names its own scale, so reusing it needs no
+  every cover read over the connection. When folders of both scales appear, a
+  scale that has all five of its sizes wins over a partial set of the other's
+  (as another screen the phone played to may leave behind a few sizes); only
+  when both scales are complete, or both are partial, does the verifier refuse
+  every cover read over that connection, and the message asks for a report;
+  `pull` then reads no further cover and says so (the `covers_uncheckable`
+  notice). A kept proof's rendition path names its own scale, so reusing it needs no
   listing, and a cover whose kept proof still holds is reused even on such a
   phone. DESIGN. Each set's sizes are also the only geometries the decode
   check accepts.
@@ -2208,7 +2211,7 @@ its details.
 | `catalogue_capture_retained`, `state_capture_retained` | info | `path`; a catalogue captured inside a state capture is not announced on its own, as the `state_capture_retained` names where the whole capture is kept |
 | `audio_index_retained` | info | `tracks`, `bytes` |
 | `artwork_proofs_reused` | info | `reused`, `total` |
-| `journal_carried` | info, or warning with `covers_uncheckable` | `earlier`, `journal`, `installed` (false on a dry run, whose `journal` is in its run directory), `carried`, `matched`, `unbound`, `gone`, `covers_proven`, `covers_unproven`, `covers_uncheckable` (true when the phone keeps covers at the sizes of both screen scales, so none could be checked; section 9.4), `unfinished` |
+| `journal_carried` | info, or warning with `covers_uncheckable` | `earlier`, `journal`, `installed` (false on a dry run, whose `journal` is in its run directory), `carried`, `matched`, `unbound`, `gone`, `covers_proven`, `covers_unproven`, `covers_uncheckable` (true when the phone's cover folders leave its screen scale ambiguous between 2x and 3x, so none could be checked; section 9.4), `unfinished` |
 | `leftover_files_found` | info | `files`, `bytes`, `paths`: a dry run of `sync` found song files no song uses, which a real sync offers to remove (section 4.5) |
 | `leftover_files_kept` | info | `files`, `bytes`, `paths`, `asked` (false when there was no terminal to ask on and no `--yes`): `sync` kept them and went on |
 | `leftover_files_removed` | info | `files`, `bytes`, `paths`, `kept` (the paths left because they changed after they were found) |
@@ -2245,7 +2248,7 @@ its details.
 | `untested_catalogue_version` | warning | `user_version`, `tested`: the phone's music database has a schema version rustunes was not tested with, and every table and column it reads; once per command |
 | `runs_kept` | warning | `error`: why earlier run directories were not pruned; the next command tries again |
 | `no_library` | warning | `pull` without a library directory |
-| `covers_uncheckable` | warning | `covers_unproven`: `pull` could check no cover, as the phone keeps covers at the sizes of both screen scales (section 9.4); the text asks for a report |
+| `covers_uncheckable` | warning | `covers_unproven`: `pull` could check no cover, as the phone's cover folders leave its screen scale ambiguous between 2x and 3x (section 9.4); the text asks for a report |
 
 ### 10.6 `confirm`
 

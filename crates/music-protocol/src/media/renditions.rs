@@ -67,26 +67,51 @@ impl Scale {
 
 /// What the folders of cover sizes in `CACHES` show of a phone's scale. The
 /// phone makes a size's folder only once some cover has a rendition of that
-/// size.
+/// size. Another screen can add a few of the other scale's sizes: a 3x phone
+/// kept old covers in a `320x320` folder beside all five 3x folders
+/// (OBSERVED), as a 2x screen it played to (a car's, say) would make them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CacheScale {
     /// No folder of a cover size exists yet.
     Unknown,
     Known(Scale),
-    /// Folders of both scales' cover sizes exist.
+    /// Folders of both scales' cover sizes exist, and neither scale has all
+    /// of its sizes while the other lacks some.
     Both,
 }
 
 impl CacheScale {
-    /// From the scales of the folders `Scale::of_folder` recognised.
-    pub fn of_folders(scales: impl IntoIterator<Item = Scale>) -> CacheScale {
-        scales
-            .into_iter()
-            .fold(CacheScale::Unknown, |seen, scale| match seen {
-                CacheScale::Unknown => CacheScale::Known(scale),
-                CacheScale::Known(known) if known == scale => seen,
+    /// From the names of the folders in `CACHES`: the one scale whose sizes
+    /// appear; with sizes of both, the scale that has all of its sizes when
+    /// the other does not (the phone's own screen renders them all; another
+    /// screen only a few).
+    pub fn of_folders<'a>(names: impl IntoIterator<Item = &'a str>) -> CacheScale {
+        let mut x3 = std::collections::BTreeSet::new();
+        let mut x2 = std::collections::BTreeSet::new();
+        for name in names {
+            if let Some(edge) = parse_geometry(name) {
+                match Scale::of_edge(edge) {
+                    Some(Scale::X3) => {
+                        x3.insert(edge);
+                    }
+                    Some(Scale::X2) => {
+                        x2.insert(edge);
+                    }
+                    None => {}
+                }
+            }
+        }
+        let complete = |found: &std::collections::BTreeSet<u16>| found.len() == Scale::EDGES;
+        match (x3.is_empty(), x2.is_empty()) {
+            (true, true) => CacheScale::Unknown,
+            (false, true) => CacheScale::Known(Scale::X3),
+            (true, false) => CacheScale::Known(Scale::X2),
+            (false, false) => match (complete(&x3), complete(&x2)) {
+                (true, false) => CacheScale::Known(Scale::X3),
+                (false, true) => CacheScale::Known(Scale::X2),
                 _ => CacheScale::Both,
-            })
+            },
+        }
     }
 
     pub const fn name(self) -> &'static str {
@@ -239,9 +264,7 @@ mod tests {
     #[test]
     fn scale_from_cache_folder_names() {
         use CacheScale::{Both, Known, Unknown};
-        let scale = |names: &[&str]| {
-            CacheScale::of_folders(names.iter().filter_map(|name| Scale::of_folder(name)))
-        };
+        let scale = |names: &[&str]| CacheScale::of_folders(names.iter().copied());
         assert_eq!(scale(&[]), Unknown);
         assert_eq!(scale(&["150x150", "180x180", "306x306"]), Unknown);
         assert_eq!(scale(&["556x556", "480x480"]), Known(Scale::X3));
@@ -255,6 +278,17 @@ mod tests {
         assert_eq!(scale(&["0556x0556", "371x371"]), Known(Scale::X2));
         assert_eq!(scale(&["556x556", "371x371"]), Both);
         assert_eq!(scale(&["371x371", "556x556", "354x354"]), Both);
+        // All five sizes of one scale and a few of the other's: the phone's
+        // own scale, as a 3x phone that a 2x screen added 320x320 to.
+        let x3 = ["144x144", "390x390", "480x480", "531x531", "556x556"];
+        let x2 = ["96x96", "260x260", "320x320", "354x354", "371x371"];
+        fn with<'a>(all: &[&'a str], extra: &[&'a str]) -> Vec<&'a str> {
+            [all, extra].concat()
+        }
+        assert_eq!(scale(&with(&x3, &["320x320", "150x150"])), Known(Scale::X3));
+        assert_eq!(scale(&with(&x2, &["556x556"])), Known(Scale::X2));
+        assert_eq!(scale(&with(&x3, &x2)), Both);
+        assert_eq!(scale(&with(&x3[1..], &["320x320"])), Both);
         assert_eq!(
             [Unknown, Known(Scale::X2), Known(Scale::X3), Both].map(CacheScale::name),
             ["unknown", "2x", "3x", "both"]

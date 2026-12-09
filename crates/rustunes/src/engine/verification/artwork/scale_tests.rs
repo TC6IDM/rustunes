@@ -111,6 +111,15 @@ async fn the_phone_scale_comes_from_its_cover_size_folders() {
         assert_eq!(receipt["scale"], "unknown");
     }
 
+    // A 3x phone's folders: all five 3x sizes, and one 2x size another
+    // screen made.
+    let observed = [
+        "144x144", "150x150", "180x180", "320x320", "390x390", "480x480", "531x531", "556x556",
+    ];
+    let (scale, receipt, _) = scale_of(phone(Some(&observed))).await;
+    assert_eq!(scale.unwrap(), Some(Scale::X3));
+    assert_eq!(receipt["scale"], "3x");
+
     let (scale, receipt, _) = scale_of(phone(Some(&["556x556", "371x371"]))).await;
     let error = scale.unwrap_err();
     assert!(is_mixed_scales(&error));

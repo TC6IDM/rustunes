@@ -1196,16 +1196,17 @@ async fn rendition_scale(
 ) -> Result<Option<Scale>> {
     control.check()?;
     let names = afc.names_if_present(renditions::CACHES).await?;
-    let mut folders: Vec<(&str, Scale)> = names
+    let mut folders: Vec<&str> = names
         .iter()
-        .filter_map(|name| Some((name.as_str(), Scale::of_folder(name)?)))
+        .map(String::as_str)
+        .filter(|name| Scale::of_folder(name).is_some())
         .collect();
-    folders.sort_unstable_by_key(|&(name, _)| name);
-    let scale = CacheScale::of_folders(folders.iter().map(|&(_, scale)| scale));
+    folders.sort_unstable();
+    let scale = CacheScale::of_folders(folders.iter().copied());
     let receipt = serde_json::json!({
         "schema": "rustunes.artwork-rendition-scale",
         "afc_path": renditions::CACHES,
-        "cover_size_folders": folders.iter().map(|&(name, _)| name).collect::<Vec<_>>(),
+        "cover_size_folders": folders,
         "scale": scale.name(),
         "phone_writes": 0
     });
