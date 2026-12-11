@@ -82,7 +82,7 @@ These tools were used to build, observe, analyse and verify. None is distributed
 
 Licences of these tools were not checked for this file, except the facts about kuna and Ghidra stated above, which come from the files in kuna's release archive.
 
-At run time `rustunes` calls FFmpeg, if it is installed, to decode cover renditions for verification, for `validate --decode`, and to convert FLAC to ALAC under `--flac-to-alac`. It is run as a separate program and is not distributed with the project.
+At run time `rustunes` calls FFmpeg, if it is installed, to decode cover renditions for verification, for `validate --decode`, and to convert FLAC to ALAC when the `convert-flac` setting is on. It is run as a separate program and is not distributed with the project.
 
 ## 4. Trademarks and Apple software
 

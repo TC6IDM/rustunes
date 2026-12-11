@@ -165,7 +165,7 @@ async fn deletion_id_errors_remain_runtime_errors_before_engine_effects() {
                 args.push("--json");
             }
             let cli = Cli::try_parse_from(args).unwrap();
-            let error = super::dispatch(cli, &engine).await.unwrap_err();
+            let error = super::dispatch(cli, &engine, false).await.unwrap_err();
             assert_eq!(error.to_string(), message);
         }
     }
@@ -434,7 +434,7 @@ fn without_wifi_chosen_commands_that_reach_or_list_phones_look_there_when_usb_ha
 
 #[test]
 fn sync_mirrors_the_library_without_a_path_or_a_selection() {
-    for extra in [&[][..], &["--dry-run", "--yes"], &["--flac-to-alac"]] {
+    for extra in [&[][..], &["--dry-run", "--yes"]] {
         let args = [&["tool", "sync"][..], extra].concat();
         assert!(Cli::try_parse_from(args).is_ok(), "{extra:?}");
     }
@@ -463,6 +463,169 @@ fn sync_mirrors_the_library_without_a_path_or_a_selection() {
         let args = [&["tool", "sync"][..], extra].concat();
         assert!(Cli::try_parse_from(args).is_err(), "{extra:?}");
     }
+}
+
+#[test]
+fn converting_flacs_is_a_setting_not_a_flag() {
+    // What `parse` reports for a line clap refuses.
+    let refusal = |args: &[&str]| {
+        let args: Vec<std::ffi::OsString> = args.iter().map(Into::into).collect();
+        let error = Cli::command().try_get_matches_from(&args).unwrap_err();
+        super::flac_to_alac_replaced(&Cli::command(), &args, error).to_string()
+    };
+    // The old flag is refused, pointing at the setting, on the three commands
+    // that took it; it is in no help or completion script.
+    for (command, extra) in [
+        ("sync", &[][..]),
+        ("push", &[]),
+        ("plan", &["--snapshot", "snapshot"]),
+    ] {
+        let args = [&["tool", command][..], extra].concat();
+        assert!(super::adds_songs(
+            &Cli::try_parse_from(&args).unwrap().command
+        ));
+        let error = refusal(&[&args[..], &["--flac-to-alac"]].concat());
+        assert!(
+            error.contains("`--flac-to-alac` is now a setting")
+                && error.contains("rustunes config convert-flac on"),
+            "{error}"
+        );
+        let help = Cli::command()
+            .find_subcommand_mut(command)
+            .unwrap()
+            .render_long_help()
+            .to_string();
+        assert!(!help.contains("flac-to-alac"), "{command}: {help}");
+    }
+    for shell in [
+        super::completions::Shell::Bash,
+        super::completions::Shell::Zsh,
+        super::completions::Shell::Fish,
+    ] {
+        let script = super::completions::script(shell, Cli::command()).unwrap();
+        assert!(!script.contains("flac-to-alac"));
+    }
+    // Elsewhere, or with another mistake on the line, clap's refusal stands.
+    for args in [
+        &["tool", "pull", "--flac-to-alac"][..],
+        &["tool", "sync", "--flac-to-alac", "--no-such-option"],
+    ] {
+        let error = refusal(args);
+        assert!(
+            error.contains("unexpected argument '--flac-to-alac'"),
+            "{args:?}: {error}"
+        );
+    }
+    for args in [
+        &["tool", "config", "flac-to-alac", "on"][..],
+        &["tool", "config", "convert-flac", "maybe"],
+    ] {
+        assert!(Cli::try_parse_from(args).is_err(), "{args:?}");
+    }
+    let pull = Cli::try_parse_from(["tool", "pull"]).unwrap();
+    assert!(!super::adds_songs(&pull.command));
+    for (value, expected) in [
+        (&["on"][..], Some(true)),
+        (&["true"], Some(true)),
+        (&["off"], Some(false)),
+        (&["false"], Some(false)),
+        (&[], None),
+    ] {
+        let args = [&["tool", "config", "convert-flac"][..], value].concat();
+        let Command::Config {
+            setting: super::ConfigCommand::ConvertFlac { value: parsed },
+        } = Cli::try_parse_from(args).unwrap().command
+        else {
+            panic!("expected config convert-flac");
+        };
+        assert_eq!(
+            parsed.map(|v| matches!(v, super::OnOff::On)),
+            expected,
+            "{value:?}"
+        );
+    }
+    let cli = Cli::try_parse_from(["rustunes", "--wifi", "config", "convert-flac", "on"]).unwrap();
+    assert!(!super::reaches_phone(&cli.command));
+}
+
+/// The convert-flac setting `run_parsed` reads reaches the planner through
+/// the commands that plan without the phone: `plan`, both its plan kinds, and
+/// `push --snapshot --dry-run` each record it in the plan they save, and
+/// leave it out when it is off. (`sync` always reads the phone first.)
+#[tokio::test]
+async fn the_convert_flac_setting_reaches_the_saved_plan() {
+    use crate::engine::state::journal::test_support;
+    let t = test_support::Temp::new();
+    let (_, state) = test_support::elsewhere_capture(&t);
+    let capture = t.0.join("capture");
+    let music = t.0.join("music");
+    std::fs::create_dir(&music).unwrap();
+    std::fs::copy(
+        crate::test_fixtures::workspace_root().join("tests/fixtures/tone-flac.flac"),
+        music.join("tone.flac"),
+    )
+    .unwrap();
+    // Nothing listens there: a step that reaches for a phone fails.
+    let engine = crate::engine::offline_test_engine(&t.0.join("no-usbmuxd"));
+    let path = |path: &std::path::Path| path.to_str().unwrap().to_owned();
+    let recorded = |plan: &std::path::Path| {
+        let plan: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(plan).unwrap()).unwrap();
+        assert!(plan.get("flac_to_alac").is_none(), "{plan}");
+        plan.get("convert_flac").cloned()
+    };
+    for convert_flac in [false, true] {
+        let expected = convert_flac.then_some(serde_json::Value::Bool(true));
+        for kind in [None, Some("--replace-library")] {
+            let output = t.0.join(format!("plan-{convert_flac}-{}", kind.is_some()));
+            let mut args = vec!["tool".to_owned(), "plan".into(), path(&music)];
+            args.extend(["--snapshot".into(), path(&capture)]);
+            args.extend(["--output".into(), path(&output)]);
+            args.extend(kind.map(str::to_owned));
+            let cli = Cli::try_parse_from(args).unwrap();
+            // A FLAC needs a journal to be added, so the plan holds a
+            // conflict; it is saved even so.
+            let _ = Box::pin(super::dispatch(cli, &engine, convert_flac))
+                .await
+                .unwrap();
+            assert_eq!(recorded(&output), expected, "{kind:?}");
+        }
+        let runs = state.join(format!("push-{convert_flac}"));
+        let cli = Cli::try_parse_from([
+            "tool".to_owned(),
+            "push".into(),
+            path(&music),
+            "--snapshot".into(),
+            path(&capture),
+            "--dry-run".into(),
+            "--state-dir".into(),
+            path(&runs),
+        ])
+        .unwrap();
+        // The dry run's later checks reach for the phone; the plan is saved
+        // before them.
+        let _ = Box::pin(super::dispatch(cli, &engine, convert_flac)).await;
+        let plans: Vec<_> = walk(&runs)
+            .into_iter()
+            .filter(|file| file.file_name().is_some_and(|name| name == "plan.json"))
+            .collect();
+        assert_eq!(plans.len(), 1, "{plans:?}");
+        assert_eq!(recorded(&plans[0]), expected, "push");
+    }
+}
+
+/// Every file under `directory`.
+fn walk(directory: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut files = Vec::new();
+    for entry in std::fs::read_dir(directory).into_iter().flatten() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            files.extend(walk(&path));
+        } else {
+            files.push(path);
+        }
+    }
+    files
 }
 
 #[test]

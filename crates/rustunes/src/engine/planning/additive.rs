@@ -38,9 +38,10 @@ pub struct Plan {
     pub mode: &'static str,
     #[serde(skip_serializing_if = "is_false")]
     pub preserve_existing_tracks: bool,
-    /// `--flac-to-alac`: a FLAC addition goes as an ALAC converted from it.
+    /// The `convert-flac` setting: a FLAC addition goes as an ALAC converted
+    /// from it.
     #[serde(skip_serializing_if = "is_false")]
-    pub flac_to_alac: bool,
+    pub convert_flac: bool,
     pub source_root: String,
     pub selection: SelectionScope,
     pub exclusions: Vec<ExcludedSource>,
@@ -196,7 +197,7 @@ pub struct SourceDecision {
         Option<crate::engine::planning::source_collection::mp3::preparation::Assessment>,
     /// This FLAC's addition sends an ALAC converted from it.
     #[serde(skip_serializing_if = "is_false")]
-    pub flac_to_alac: bool,
+    pub convert_flac: bool,
     pub validation_issues: Vec<source_validation::Issue>,
     pub matches: Vec<ExistingMatch>,
     pub artwork: ArtworkDecision,
@@ -807,7 +808,7 @@ fn build_inner_with_control(
                 description.refusal.clone().unwrap_or_else(|| format!("Changed audio at the source path of a track this tool inserted from a {} file; sync with --replace-changed replaces the track (removes it, then adds the new audio)", source.source.format().label())),
             );
         } else if let Some(prepared) = prepared {
-            let converts = sources.flac_to_alac
+            let converts = sources.convert_flac
                 && source.source.format() == music_protocol::media::format::Format::Flac;
             row.decision = match prepared {
                 Err(refusal) => refusal,
@@ -855,7 +856,7 @@ fn build_inner_with_control(
                                 .map(|p| (p.sha256.as_str(), p.bytes));
                                 row.artwork =
                                     artwork_decision(cover, &[], catalog, index, &journal);
-                                row.flac_to_alac = converts;
+                                row.convert_flac = converts;
                                 if let Some(report) = row.mp3_insertion.as_mut() {
                                     report.insertion_route = Some("insert_batch");
                                     report.required_qualification = if converts {
@@ -909,7 +910,7 @@ fn build_inner_with_control(
             projected: None,
             mp3: None,
             mp3_insertion: None,
-            flac_to_alac: false,
+            convert_flac: false,
             validation_issues: Vec::new(),
             matches: Vec::new(),
             artwork: ArtworkDecision::UnavailableUntilSourceValidated,
@@ -931,7 +932,7 @@ fn build_inner_with_control(
         schema: "rustunes.additive-plan",
         mode: "additive_dry_run",
         preserve_existing_tracks,
-        flac_to_alac: sources.flac_to_alac,
+        convert_flac: sources.convert_flac,
         source_root: sources
             .root
             .to_str()
@@ -1272,7 +1273,7 @@ fn mp3_row(
         projected: desired.and_then(Result::ok),
         mp3: Some(source.source.clone()),
         mp3_insertion: preparation,
-        flac_to_alac: false,
+        convert_flac: false,
         validation_issues: music_protocol::media::mpeg::cover_left_out(&source.source.artwork)
             .map(|why| source_validation::Issue::cover_left_out(&why))
             .into_iter()
@@ -1533,7 +1534,7 @@ fn source_row(source: &SourceTrack) -> SourceDecision {
         projected: None,
         mp3: None,
         mp3_insertion: None,
-        flac_to_alac: false,
+        convert_flac: false,
         validation_issues: Vec::new(),
         matches: Vec::new(),
         artwork: ArtworkDecision::UnavailableUntilSourceValidated,
@@ -2130,13 +2131,13 @@ fn validate_relative(path: &str) -> Result<()> {
 fn same_name(a: &str, b: &str) -> bool {
     a == b || (a.is_ascii() && b.is_ascii() && a.eq_ignore_ascii_case(b))
 }
-/// Why `--flac-to-alac` leaves out `source`: a FLAC that cannot be converted
-/// without losing audio.
+/// Why the `convert-flac` setting leaves out `source`: a FLAC that cannot be
+/// converted without losing audio.
 pub(crate) fn unconvertible(
     sources: &SourceCollection,
     source: &music_protocol::media::mpeg::Source,
 ) -> Option<anyhow::Error> {
-    (sources.flac_to_alac && source.format() == music_protocol::media::format::Format::Flac)
+    (sources.convert_flac && source.format() == music_protocol::media::format::Format::Flac)
         .then(|| crate::engine::execution::flac_to_alac::convertible(source).err())
         .flatten()
 }

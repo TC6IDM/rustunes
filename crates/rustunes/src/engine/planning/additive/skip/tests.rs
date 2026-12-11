@@ -128,7 +128,7 @@ pub(crate) fn row(path: &str, code: &'static str, message: &str) -> SourceDecisi
         projected: None,
         mp3: None,
         mp3_insertion: None,
-        flac_to_alac: false,
+        convert_flac: false,
         validation_issues: Vec::new(),
         matches: Vec::new(),
         artwork: super::super::ArtworkDecision::UnavailableUntilSourceValidated,

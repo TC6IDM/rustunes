@@ -162,7 +162,7 @@ fn load_with_access(
             "duplicate addition source"
         );
     }
-    sources.flac_to_alac = match saved.get("flac_to_alac") {
+    sources.convert_flac = match saved.get("convert_flac") {
         None => false,
         Some(value) => value.as_bool().context("invalid FLAC conversion policy")?,
     };

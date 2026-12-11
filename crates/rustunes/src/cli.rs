@@ -151,6 +151,21 @@ enum MetadataCommand {
 enum ConfigCommand {
     /// Set the library directory `sync` mirrors and `push` and `pull` default to; without DIR, print it.
     Library { directory: Option<PathBuf> },
+    /// Send new FLAC songs as ALAC, converted with FFmpeg: on or off (the default); without a value, print it.
+    ///
+    /// With it on, `sync` and `push` send each new FLAC as ALAC, and `plan` plans them that way. Songs already on the phone stay as they are.
+    ConvertFlac {
+        #[arg(value_enum)]
+        value: Option<OnOff>,
+    },
+}
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum OnOff {
+    #[value(alias = "true")]
+    On,
+    #[value(alias = "false")]
+    Off,
 }
 
 // Parsed once per run.
@@ -243,9 +258,6 @@ enum Command {
         /// Operations per native session besides its update_db_info, at most and by default 499 (one operation file): each removed track is one, and each new track with its cover (at 1, each MP3 or other non-ALAC track still goes in an insert batch of its own); each batch is verified before the next, and any other change runs one per session afterwards.
         #[arg(long, default_value_t = DEFAULT_BATCH, value_parser = clap::value_parser!(u64).range(1..=MAX_BATCH))]
         batch_size: u64,
-        /// Send each new FLAC as an ALAC converted from it with FFmpeg (checked first, before anything else); the conversion must decode to the FLAC's exact audio.
-        #[arg(long)]
-        flac_to_alac: bool,
         /// Mirror the files in the library's subfolders too; without it only the files directly in the library directory are mirrored.
         #[arg(long)]
         recursive: bool,
@@ -273,9 +285,6 @@ enum Command {
         /// New tracks, with their covers, per native session, as for sync.
         #[arg(long, default_value_t = DEFAULT_BATCH, value_parser = clap::value_parser!(u64).range(1..=MAX_BATCH))]
         batch_size: u64,
-        /// Send each new FLAC as an ALAC converted from it with FFmpeg, as for sync.
-        #[arg(long)]
-        flac_to_alac: bool,
         /// Send the files in subfolders too; without it only the files directly in the directory are sent.
         #[arg(long)]
         recursive: bool,
@@ -398,9 +407,6 @@ enum Command {
         /// Plan additions only and preserve existing tracks, retaining field differences in the report.
         #[arg(long)]
         add_only: bool,
-        /// Plan each new FLAC as an ALAC converted from it (sync --flac-to-alac); FFmpeg is checked first.
-        #[arg(long)]
-        flac_to_alac: bool,
         /// Plan removing every track, then adding the selected sources again (sync --replace-library).
         #[arg(long, conflicts_with = "add_only")]
         replace_library: bool,
@@ -657,18 +663,20 @@ fn parse() -> std::result::Result<(Cli, Option<(String, serde_json::Value)>), Ex
     command.build();
     let matches = match command.clone().try_get_matches_from(&args) {
         Ok(matches) => matches,
-        Err(error)
+        Err(error) => {
+            let error = flac_to_alac_replaced(&command, &args, error);
             if machine::requested(&args)
                 && !matches!(
                     error.kind(),
                     clap::error::ErrorKind::DisplayHelp
                         | clap::error::ErrorKind::DisplayVersion
                         | clap::error::ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
-                ) =>
-        {
-            return Err(machine::usage_error(&error));
+                )
+            {
+                return Err(machine::usage_error(&error));
+            }
+            error.exit()
         }
-        Err(error) => error.exit(),
     };
     let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|error| error.exit());
     let operation =
@@ -677,22 +685,17 @@ fn parse() -> std::result::Result<(Cli, Option<(String, serde_json::Value)>), Ex
 }
 
 async fn run_parsed(cli: Cli) -> Result<ExitCode> {
+    // The convert-flac setting, read once for the commands that add songs.
     // Converting needs FFmpeg: find it before anything else, the phone
     // included.
-    if matches!(
-        cli.command,
-        Command::Sync {
-            flac_to_alac: true,
-            ..
-        } | Command::Push {
-            flac_to_alac: true,
-            ..
-        } | Command::Plan {
-            flac_to_alac: true,
-            ..
-        }
-    ) {
-        crate::engine::execution::flac_to_alac::require_ffmpeg()?;
+    let convert_flac = adds_songs(&cli.command) && config::convert_flac()?;
+    if convert_flac {
+        crate::engine::execution::flac_to_alac::require_ffmpeg().with_context(|| {
+            format!(
+                "FLAC songs are set to be sent as ALAC, which needs FFmpeg; {}, or send FLACs as they are with `rustunes config convert-flac off`",
+                crate::engine::execution::flac_to_alac::INSTALL_FFMPEG
+            )
+        })?;
     }
     let deletion_json = match &cli.command {
         Command::Prune { options, .. }
@@ -754,7 +757,9 @@ async fn run_parsed(cli: Cli) -> Result<ExitCode> {
         }
         // Boxed: the commands nest futures deeper than the compiler's layout
         // query limit allows when the binary lays out the whole run.
-        Box::pin(dispatch(cli, &engine)).await.map_err(|error| {
+        Box::pin(dispatch(cli, &engine, convert_flac))
+            .await
+            .map_err(|error| {
             if device::phone_slept() {
                 error.context(
                     "the phone went to sleep during this Wi-Fi command and closed its connections; try again, and if it keeps happening, unlock the phone and keep its screen on",
@@ -908,6 +913,55 @@ const MAX_BATCH: u64 = crate::engine::planning::change::MAX_BATCH as u64;
 /// sessions of 499 insertions and of 499 removals were verified on the phone.
 const DEFAULT_BATCH: u64 = crate::engine::planning::change::DEFAULT_BATCH as u64;
 
+/// Commands that add songs, and so follow the convert-flac setting.
+fn adds_songs(command: &Command) -> bool {
+    matches!(
+        command,
+        Command::Sync { .. } | Command::Push { .. } | Command::Plan { .. }
+    )
+}
+
+/// What `--flac-to-alac`, which earlier versions took, is refused with.
+const FLAC_TO_ALAC_REPLACED: &str = "`--flac-to-alac` is now a setting: turn it on once with `rustunes config convert-flac on`, then run the command without `--flac-to-alac`";
+
+/// `error`, clap's refusal of the line `args`, unless what it refused is the
+/// `--flac-to-alac` that `sync`, `push` and `plan` took in earlier versions
+/// and the line is otherwise one of them: then a usage error that points at
+/// the setting that replaced it. The flag is not kept hidden, as completion
+/// scripts would still offer it.
+fn flac_to_alac_replaced(
+    command: &clap::Command,
+    args: &[std::ffi::OsString],
+    error: clap::Error,
+) -> clap::Error {
+    use clap::error::{ContextKind, ContextValue, ErrorKind};
+    const FLAG: &str = "--flac-to-alac";
+    let refused = matches!(
+        error.get(ContextKind::InvalidArg),
+        Some(ContextValue::String(arg)) if arg == FLAG
+    );
+    if error.kind() != ErrorKind::UnknownArgument || !refused {
+        return error;
+    }
+    // The same line without the flag; after `--` an argument is a value.
+    let mut values = false;
+    let without = args.iter().filter(|arg| {
+        values |= *arg == "--";
+        values || *arg != FLAG
+    });
+    let Ok(matches) = command.clone().try_get_matches_from(without) else {
+        return error;
+    };
+    match matches.subcommand_name() {
+        Some(name @ ("sync" | "push" | "plan")) => command
+            .find_subcommand(name)
+            .unwrap_or(command)
+            .clone()
+            .error(ErrorKind::UnknownArgument, FLAC_TO_ALAC_REPLACED),
+        _ => error,
+    }
+}
+
 /// Commands that open phone services; the rest work from local files.
 fn reaches_phone(command: &Command) -> bool {
     matches!(
@@ -1026,7 +1080,9 @@ fn configured_engine_output(device: engine::DeviceConfig, deletion_json: bool) -
     )
 }
 
-async fn dispatch(cli: Cli, engine: &engine::Engine) -> Result<ExitCode> {
+/// Run the parsed command; `convert_flac` is the convert-flac setting
+/// `run_parsed` read for the commands that add songs (`adds_songs`).
+async fn dispatch(cli: Cli, engine: &engine::Engine, convert_flac: bool) -> Result<ExitCode> {
     match cli.command {
         Command::Cache { action } => {
             let directory = fingerprint_cache_directory()?;
@@ -1200,7 +1256,6 @@ async fn dispatch(cli: Cli, engine: &engine::Engine) -> Result<ExitCode> {
             host_name,
             seconds,
             batch_size,
-            flac_to_alac,
             recursive,
         } => {
             let library = config::library()?;
@@ -1225,7 +1280,7 @@ async fn dispatch(cli: Cli, engine: &engine::Engine) -> Result<ExitCode> {
                         seconds,
                         batch_size: batch_size as usize,
                         dry_run,
-                        flac_to_alac,
+                        convert_flac,
                         pinned: None,
                     },
                     yes,
@@ -1300,7 +1355,7 @@ async fn dispatch(cli: Cli, engine: &engine::Engine) -> Result<ExitCode> {
                     seconds,
                     add_only: false,
                     batch_size: batch_size as usize,
-                    flac_to_alac,
+                    convert_flac,
                     pinned: None,
                     library: Some(&library),
                     removals: &left,
@@ -1324,7 +1379,6 @@ async fn dispatch(cli: Cli, engine: &engine::Engine) -> Result<ExitCode> {
             host_name,
             seconds,
             batch_size,
-            flac_to_alac,
             recursive,
             include,
             exclude,
@@ -1357,7 +1411,7 @@ async fn dispatch(cli: Cli, engine: &engine::Engine) -> Result<ExitCode> {
                     seconds,
                     add_only: true,
                     batch_size: batch_size as usize,
-                    flac_to_alac,
+                    convert_flac,
                     pinned: None,
                     library: matched.as_deref(),
                     removals: &[],
@@ -1403,6 +1457,9 @@ async fn dispatch(cli: Cli, engine: &engine::Engine) -> Result<ExitCode> {
         Command::Config {
             setting: ConfigCommand::Library { directory },
         } => config::set_library(directory.as_deref())?,
+        Command::Config {
+            setting: ConfigCommand::ConvertFlac { value },
+        } => config::set_convert_flac(value.map(|value| matches!(value, OnOff::On)))?,
         Command::Artwork {
             file,
             snapshot,
@@ -1553,7 +1610,6 @@ async fn dispatch(cli: Cli, engine: &engine::Engine) -> Result<ExitCode> {
         Command::Plan {
             path,
             add_only,
-            flac_to_alac,
             replace_library,
             replace_changed,
             remove_missing,
@@ -1599,7 +1655,7 @@ async fn dispatch(cli: Cli, engine: &engine::Engine) -> Result<ExitCode> {
                             journal: journal.as_deref(),
                             output: output.as_deref(),
                             selection: &options,
-                            flac_to_alac,
+                            convert_flac,
                         },
                         json,
                     );
@@ -1612,7 +1668,7 @@ async fn dispatch(cli: Cli, engine: &engine::Engine) -> Result<ExitCode> {
                     json,
                     &options,
                     add_only,
-                    flac_to_alac,
+                    convert_flac,
                 )
             })
             .await
@@ -1948,7 +2004,7 @@ pub(crate) fn plan_command(
     json: bool,
     options: &source_collection::SelectionOptions,
     add_only: bool,
-    flac_to_alac: bool,
+    convert_flac: bool,
 ) -> Result<bool> {
     let engine = configured_engine()?;
     let result = engine.plan(engine::PlanRequest {
@@ -1958,7 +2014,7 @@ pub(crate) fn plan_command(
         output,
         selection: options,
         add_only,
-        flac_to_alac,
+        convert_flac,
     })?;
     if machine::enabled() {
         if !result.ready() {
@@ -1990,7 +2046,7 @@ pub(crate) fn plan_report(result: &engine::PlanResult) -> serde_json::Value {
                 "path": path,
                 "track_id": track_id,
                 "destination": destination,
-                "flac_to_alac": source.flac_to_alac,
+                "convert_flac": source.convert_flac,
             })),
             additive::Decision::Conflict { code, message } => actions.push(json!({
                 "action": "conflict",
@@ -2187,7 +2243,7 @@ pub(crate) fn write_plan(
         for source in &plan.sources {
             match &source.decision {
                 additive::Decision::Add { track_id, path, .. } => {
-                    let converted = if source.flac_to_alac {
+                    let converted = if source.convert_flac {
                         " (FLAC → ALAC)"
                     } else {
                         ""

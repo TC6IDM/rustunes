@@ -3,94 +3,17 @@
 //! directory and never from a saved snapshot; and which one it may write.
 use std::{
     fs,
-    os::unix::fs::{DirBuilderExt, PermissionsExt},
+    os::unix::fs::DirBuilderExt,
     path::{Path, PathBuf},
 };
 
-use sha2::{Digest, Sha256};
 use tokio::time::Instant;
 
 use super::*;
-use crate::engine::state::{init_record, journal::test_support};
-
-/// A capture saved as a run saves it, under `directory`, of a phone
-/// `record` initialised (`device` its digest) that holds no track.
-fn initialised_capture(
-    directory: &Path,
-    device: &[u8; 32],
-    record: &init_record::InitRecord,
-) -> Snapshot {
-    let hex = |bytes: &[u8]| music_protocol::protocol::transfer::hex(bytes);
-    for path in [directory.to_path_buf(), directory.join("catalog")] {
-        fs::DirBuilder::new().mode(0o700).create(path).unwrap();
-    }
-    let database = directory.join("catalog/MediaLibrary.sqlitedb");
-    music_protocol::test_support::catalogue::copy_closed_collection_fixture(&database);
-    let connection = rusqlite::Connection::open(&database).unwrap();
-    connection
-        .execute_batch(&format!(
-            "UPDATE db_info SET db_pid={};
-             DELETE FROM item; DELETE FROM item_extra; DELETE FROM item_store;
-             DELETE FROM item_state; DELETE FROM item_stats;",
-            record.database_pid as i64
-        ))
-        .unwrap();
-    connection.close().unwrap();
-    let catalog =
-        music_protocol::catalogue::sqlite::read_snapshot(&database, None, &std::env::temp_dir())
-            .unwrap();
-    assert!(catalog.tracks().is_empty());
-    let prefs = record.prefs("rustunes").unwrap().raw;
-    let library = music_protocol::catalogue::identity::parse(&prefs).unwrap();
-    let hashes = catalog.source_hashes();
-    let index = serde_json::json!({
-        "schema":"rustunes.device-audio-index","complete":true,
-        "identity":{"device_identifier_sha256":hex(device),
-            "library_identity_sha256":hex(&library.binding_sha256())},
-        "catalog":{"database_sha256":hex(&hashes.database),"database_bytes":hashes.database_bytes,
-            "wal_sha256":null,"wal_bytes":null,"persisted_media_anchor":catalog.persisted_media_anchor()},
-        "track_count":0,"total_bytes":0,"alac_track_count":0,"other_track_count":0,
-        "records":[],"other_records":[],"unfilled_records":[],
-        "encoded_audio_kind":"encoded-alac-not-pcm","progress_sha256":hex(&Sha256::digest(b"progress")),
-        "completed_unix_time_ns":"1","fresh_prefs_before_after_components_equal":true,
-        "atomic_snapshot_claim":false,"catalog_metadata":{},
-    });
-    for name in [
-        "before-iTunesPrefs",
-        "before-iTunesPrefs.plist",
-        "after-iTunesPrefs",
-        "after-iTunesPrefs.plist",
-    ] {
-        fs::write(directory.join(name), &prefs).unwrap();
-    }
-    fs::write(
-        directory.join("complete-index.json"),
-        serde_json::to_vec(&index).unwrap(),
-    )
-    .unwrap();
-    fs::write(directory.join("progress.jsonl"), b"progress").unwrap();
-    for file in fs::read_dir(directory)
-        .unwrap()
-        .map(|e| e.unwrap().path())
-        .chain([database])
-    {
-        if file.is_file() {
-            fs::set_permissions(file, fs::Permissions::from_mode(0o600)).unwrap();
-        }
-    }
-    snapshot::open(directory).unwrap()
-}
-
-/// A capture of a phone holding no track that `init` prepared from another
-/// state directory, and the state directory `t/state` beside it, which holds
-/// nothing for that phone yet.
-fn elsewhere_capture(t: &test_support::Temp) -> (Snapshot, PathBuf) {
-    let device = [7; 32];
-    // Another state directory's record: the capture's library and database.
-    let record = init_record::load_or_create(&t.0.join("elsewhere"), &device).unwrap();
-    let saved = initialised_capture(&t.0.join("capture"), &device, &record);
-    (saved, t.0.join("state"))
-}
+use crate::engine::state::{
+    init_record,
+    journal::test_support::{self, elsewhere_capture, initialised_capture},
+};
 
 /// Where the journal for the phone and library `saved` shows belongs in
 /// `state`.

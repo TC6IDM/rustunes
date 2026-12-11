@@ -1685,7 +1685,7 @@ fn source_paths_report_why_a_track_has_no_pinned_source() {
 
 /// A FLAC whose audio changed since an insert batch sent the ALAC converted
 /// from it: a replacement of that track is proposed, with or without
-/// --flac-to-alac, and nothing is added beside it.
+/// the `convert-flac` setting, and nothing is added beside it.
 #[test]
 fn a_flac_whose_audio_changed_since_its_conversion_is_proposed_for_replacement() {
     use crate::engine::state::journal::{Conversion, InsertBatchState, InsertIntent, InsertTarget};
@@ -1801,7 +1801,7 @@ fn a_flac_whose_audio_changed_since_its_conversion_is_proposed_for_replacement()
                 .unwrap(),
         )
         .unwrap();
-        sources.flac_to_alac = flag;
+        sources.convert_flac = flag;
         let plan = build(
             &sources,
             &catalog,
@@ -1851,7 +1851,7 @@ fn a_flac_whose_audio_changed_since_its_conversion_is_proposed_for_replacement()
                 .unwrap(),
         )
         .unwrap();
-        sources.flac_to_alac = flag;
+        sources.convert_flac = flag;
         let plan = build(
             &sources,
             &catalog,

@@ -1,4 +1,4 @@
-//! FLAC sent as ALAC (`sync --flac-to-alac`). FFmpeg converts each FLAC a
+//! FLAC sent as ALAC (`config convert-flac on`). FFmpeg converts each FLAC a
 //! plan adds into a private temporary ALAC-in-M4A file, which then goes
 //! through the ordinary ALAC insert batch. FFmpeg runs directly, never
 //! through a shell, and converts only the audio and the front cover. The tags
@@ -55,26 +55,30 @@ impl Ffmpeg {
     }
 }
 
+/// How to get FFmpeg, for the errors of the commands that need it.
+pub(crate) const INSTALL_FFMPEG: &str = "install FFmpeg (on Fedora: dnf install ffmpeg-free)";
+
 /// Find FFmpeg before anything else is done: on `PATH`, with the ALAC encoder
-/// and both decoders the conversion and its check need.
+/// and both decoders the conversion and its check need. The error says only
+/// what is wrong with FFmpeg; the caller says why it is needed and how to get
+/// it (`INSTALL_FFMPEG`).
 pub(crate) fn require_ffmpeg() -> Result<Ffmpeg> {
-    const HINT: &str = "--flac-to-alac needs FFmpeg with its ALAC encoder and its FLAC and ALAC decoders; install ffmpeg (on Fedora: dnf install ffmpeg-free) and run again";
     let found = std::env::var_os("PATH").is_some_and(|paths| {
         std::env::split_paths(&paths).any(|directory| {
             fs::metadata(directory.join("ffmpeg"))
                 .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
         })
     });
-    ensure!(found, "FFmpeg is not on PATH; {HINT}");
+    ensure!(found, "FFmpeg is not installed");
     let listing = |argument: &str| -> Result<String> {
         let output = Command::new("ffmpeg")
             .args(["-nostdin", "-hide_banner", argument])
             .stdin(Stdio::null())
             .output()
-            .with_context(|| format!("running ffmpeg {argument}; {HINT}"))?;
+            .with_context(|| format!("FFmpeg could not be started (ffmpeg {argument})"))?;
         ensure!(
             output.status.success(),
-            "ffmpeg {argument} failed ({}); {HINT}",
+            "FFmpeg did not work (ffmpeg {argument}: {})",
             output.status
         );
         Ok(String::from_utf8_lossy(&output.stdout).into_owned())
@@ -89,7 +93,7 @@ pub(crate) fn require_ffmpeg() -> Result<Ffmpeg> {
         version.starts_with("ffmpeg version ")
             && version.len() <= 256
             && !version.chars().any(char::is_control),
-        "ffmpeg -version printed no version line; {HINT}"
+        "FFmpeg did not say which version it is"
     );
     // A listing line is its capability flags, the codec's name and its
     // description, as in " A....D alac   ALAC (Apple Lossless Audio Codec)".
@@ -101,14 +105,12 @@ pub(crate) fn require_ffmpeg() -> Result<Ffmpeg> {
     };
     let encoders = listing("-encoders")?;
     let decoders = listing("-decoders")?;
-    ensure!(
-        lists(&encoders, "alac"),
-        "this FFmpeg has no ALAC encoder; {HINT}"
-    );
+    ensure!(lists(&encoders, "alac"), "this FFmpeg cannot write ALAC");
     for name in ["flac", "alac"] {
         ensure!(
             lists(&decoders, name),
-            "this FFmpeg has no {name} decoder; {HINT}"
+            "this FFmpeg cannot read {}",
+            name.to_uppercase()
         );
     }
     Ok(Ffmpeg { version })
@@ -387,7 +389,7 @@ pub(crate) fn reconvert(
     sent: &music_protocol::media::fingerprint::TransferredSource,
     directory: &Directory,
 ) -> Result<PathBuf> {
-    let ffmpeg = require_ffmpeg()?;
+    let ffmpeg = require_ffmpeg().with_context(|| format!("it needs FFmpeg; {INSTALL_FFMPEG}"))?;
     ensure!(
         ffmpeg.version == conversion.ffmpeg,
         "FFmpeg is now {:?}, not the {:?} that converted it",

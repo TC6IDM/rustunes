@@ -41,8 +41,9 @@ pub struct Options<'a> {
     /// is one. At 1 each track has a session of its own, and an MP3 only a
     /// batch can send goes in an insert batch of its own.
     pub batch_size: usize,
-    /// `--flac-to-alac`: send each new FLAC as an ALAC converted from it.
-    pub flac_to_alac: bool,
+    /// The `convert-flac` setting: send each new FLAC as an ALAC converted
+    /// from it.
+    pub convert_flac: bool,
     /// A saved plan's additions and updates (`apply`): this run's plan must
     /// name exactly these before anything is sent. The fresh syncs a run
     /// continues with are not pinned.
@@ -297,7 +298,7 @@ pub(crate) async fn run_with(
     let plan_path = plan.clone();
     let journal_option = journal.try_exists()?.then(|| journal.clone());
     let add_only = options.add_only;
-    let flac_to_alac = options.flac_to_alac;
+    let convert_flac = options.convert_flac;
     let pinned = options.pinned.cloned();
     let left: Vec<String> = options
         .removals
@@ -313,7 +314,7 @@ pub(crate) async fn run_with(
             output: Some(&plan_path),
             selection: &plan_options,
             add_only,
-            flac_to_alac,
+            convert_flac,
         })?;
         planning_engine.emit(Event::PlanReady(&report))?;
         let skipped = Skipped::planned(&report.plan);
@@ -793,10 +794,16 @@ async fn add_in_batches(
     crate::engine::execution::native_insert::create_trace(&audio)?;
     let converter = if members.iter().any(|m| m.convert) {
         ensure!(
-            options.flac_to_alac,
-            "the plan converts FLACs, which needs --flac-to-alac"
+            options.convert_flac,
+            "the plan converts FLACs, but sending FLACs as ALAC is off"
         );
-        let ffmpeg = crate::engine::execution::flac_to_alac::require_ffmpeg()?;
+        let ffmpeg =
+            crate::engine::execution::flac_to_alac::require_ffmpeg().with_context(|| {
+                format!(
+                    "this plan sends FLAC songs as ALAC, which needs FFmpeg; {} and run again",
+                    crate::engine::execution::flac_to_alac::INSTALL_FFMPEG
+                )
+            })?;
         // An outstanding input that cannot be read keeps every leftover.
         if let Ok(keep) =
             insert_batch::outstanding_sources(&Journal::open_read_only(journal, &identity)?)
@@ -1195,7 +1202,7 @@ mod tests {
                         seconds: 5,
                         add_only: false,
                         batch_size: 1,
-                        flac_to_alac: false,
+                        convert_flac: false,
                         pinned: None,
                         library: None,
                         removals: &[],
@@ -1242,7 +1249,7 @@ mod tests {
             projected: None,
             mp3: Some(mp3),
             mp3_insertion: None,
-            flac_to_alac: false,
+            convert_flac: false,
             validation_issues: Vec::new(),
             matches: vec![ExistingMatch {
                 track_id: "0000000000001234".into(),

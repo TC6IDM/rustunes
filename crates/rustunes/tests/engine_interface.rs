@@ -141,7 +141,7 @@ async fn caller_cancellation_and_deadline_refuse_before_state_or_device_work() {
             dry_run: false,
             seconds: 5,
             add_only: false,
-            flac_to_alac: false,
+            convert_flac: false,
             batch_size: 1,
             pinned: None,
             library: None,
@@ -194,7 +194,7 @@ async fn caller_cancellation_and_deadline_refuse_before_state_or_device_work() {
                 output: Some(&plan),
                 selection: &selection,
                 add_only: false,
-                flac_to_alac: false
+                convert_flac: false
             })
             .err()
             .unwrap()
@@ -233,7 +233,7 @@ async fn caller_cancellation_and_deadline_refuse_before_state_or_device_work() {
             dry_run: true,
             seconds: 5,
             add_only: false,
-            flac_to_alac: false,
+            convert_flac: false,
             batch_size: 1,
             pinned: None,
             library: None,
@@ -259,7 +259,7 @@ async fn caller_cancellation_and_deadline_refuse_before_state_or_device_work() {
                 dry_run: true,
                 seconds: 1,
                 add_only: false,
-                flac_to_alac: false,
+                convert_flac: false,
                 batch_size: 1,
                 pinned: None,
                 library: None,
@@ -384,7 +384,7 @@ fn frontend_observer_error_stops_planning_before_opening_saved_inputs() {
             output: None,
             selection: &SelectionOptions::default(),
             add_only: false,
-            flac_to_alac: false,
+            convert_flac: false,
         })
         .err()
         .unwrap();

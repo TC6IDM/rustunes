@@ -56,7 +56,7 @@ pub fn generate(
             };
             // A FLAC converted to ALAC lands as an M4A.
             let format = match prepared.source().format() {
-                Format::Flac if sources.flac_to_alac => Format::Alac,
+                Format::Flac if sources.convert_flac => Format::Alac,
                 format => format,
             };
             let path = next_path(&mut random, &folders, &mut paths, format.extension())?;

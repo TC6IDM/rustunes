@@ -425,9 +425,9 @@ pub struct SourceCollection {
     pub failures: Vec<InspectionFailure>,
     /// All aliases/variants remain in tracks. The planner must resolve groups.
     pub duplicates: Vec<DuplicateGroup>,
-    /// `--flac-to-alac`: a FLAC not yet on the phone is sent as an ALAC
-    /// converted from it. Inspection leaves it off; the request sets it.
-    pub flac_to_alac: bool,
+    /// The `convert-flac` setting: a FLAC not yet on the phone is sent as an
+    /// ALAC converted from it. Inspection leaves it off; the request sets it.
+    pub convert_flac: bool,
 }
 
 impl SourceCollection {
@@ -574,7 +574,7 @@ pub fn inspect_with_progress(
         exclusions: selection.exclusions.clone(),
         failures,
         duplicates,
-        flac_to_alac: false,
+        convert_flac: false,
     })
 }
 

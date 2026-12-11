@@ -86,8 +86,8 @@ pub struct Request<'a> {
     pub batch_size: usize,
     /// Show the proposal and stop; nothing changes.
     pub dry_run: bool,
-    /// `--flac-to-alac`: the adding sync sends each FLAC as an ALAC.
-    pub flac_to_alac: bool,
+    /// The `convert-flac` setting: the adding sync sends each FLAC as an ALAC.
+    pub convert_flac: bool,
     /// A saved plan's actions (`apply`): the tracks this run removes, and the
     /// sources its adding sync adds, must be exactly the plan's.
     pub pinned: Option<&'a crate::engine::ChangePins>,
@@ -203,7 +203,7 @@ pub(crate) async fn run(
     let source = std::fs::canonicalize(r.source).context("opening the source directory")?;
     let selected = crate::engine::planning::source_collection::select(&source, r.selection)?;
     if r.kind == Kind::Library {
-        insertable(engine, &selected, r.flac_to_alac)?;
+        insertable(engine, &selected, r.convert_flac)?;
     }
     let run = layout::new_run(r.state)?;
     engine.emit(Event::RunEvidence(&run))?;
@@ -293,7 +293,7 @@ pub(crate) async fn run(
                     &run,
                     &journal_path,
                     r.selection,
-                    r.flac_to_alac,
+                    r.convert_flac,
                 )
                 .await?;
                 if let Some(pinned) = r.pinned {
@@ -430,7 +430,7 @@ pub(crate) async fn run(
             seconds: r.seconds,
             add_only: true,
             batch_size: r.batch_size,
-            flac_to_alac: r.flac_to_alac,
+            convert_flac: r.convert_flac,
             pinned: r.pinned,
             library: None,
             removals: &[],
@@ -477,7 +477,7 @@ pub(crate) async fn run(
             plan.clone(),
         );
         let selection = selection.clone();
-        let flac_to_alac = r.flac_to_alac;
+        let convert_flac = r.convert_flac;
         tokio::task::spawn_blocking(move || {
             engine.plan(PlanRequest {
                 source: &source,
@@ -486,7 +486,7 @@ pub(crate) async fn run(
                 output: Some(&plan),
                 selection: &selection,
                 add_only: true,
-                flac_to_alac,
+                convert_flac,
             })
         })
         .await
@@ -537,12 +537,12 @@ pub(crate) async fn run(
 }
 
 /// Refuse a whole-library replacement while a selected source is one this
-/// tool can never add (with `flac_to_alac`, a FLAC it cannot convert); each
+/// tool can never add (with `convert_flac`, a FLAC it cannot convert); each
 /// is named so it can be excluded.
 fn insertable(
     engine: &Engine,
     selected: &crate::engine::planning::source_collection::Selection,
-    flac_to_alac: bool,
+    convert_flac: bool,
 ) -> Result<()> {
     let mut last = std::time::Instant::now();
     let mut sources = crate::engine::planning::source_collection::inspect_with_progress(
@@ -556,7 +556,7 @@ fn insertable(
             Ok(())
         },
     )?;
-    sources.flac_to_alac = flac_to_alac;
+    sources.convert_flac = convert_flac;
     let refused = crate::engine::planning::additive::uninsertable_sources(&sources);
     ensure!(
         refused.is_empty(),
@@ -814,7 +814,7 @@ async fn changed_audio(
     run: &Path,
     journal: &Path,
     selection: &SelectionOptions,
-    flac_to_alac: bool,
+    convert_flac: bool,
 ) -> Result<Vec<(String, String)>> {
     ensure!(
         journal.join("journal.sqlite").try_exists()?,
@@ -836,7 +836,7 @@ async fn changed_audio(
             output: Some(&plan),
             selection: &selection,
             add_only: false,
-            flac_to_alac,
+            convert_flac,
         })
     })
     .await

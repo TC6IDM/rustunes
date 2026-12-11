@@ -24,6 +24,11 @@ fn scratch(name: &str) -> PathBuf {
 /// Run the CLI with `--message-format json`, isolated from this host's
 /// settings and state.
 fn run(args: &[&str], home: &Path, stdin: &str) -> Output {
+    run_with(args, home, stdin, &[])
+}
+
+/// `run`, with these environment variables set too.
+fn run_with(args: &[&str], home: &Path, stdin: &str, environment: &[(&str, &Path)]) -> Output {
     use std::io::Write;
     let mut child = Command::new(env!("CARGO_BIN_EXE_rustunes"))
         .arg("--message-format")
@@ -33,6 +38,7 @@ fn run(args: &[&str], home: &Path, stdin: &str) -> Output {
         .env("XDG_CONFIG_HOME", home.join("config"))
         .env("XDG_STATE_HOME", home.join("state"))
         .env("USBMUXD_SOCKET_ADDRESS", home.join("no-usbmuxd"))
+        .envs(environment.iter().copied())
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
@@ -160,6 +166,107 @@ fn config_reports_the_library_it_sets() {
         config["library"],
         std::fs::canonicalize(&library).unwrap().to_str().unwrap()
     );
+}
+
+#[test]
+fn config_reports_convert_flac_and_keeps_the_library() {
+    let home = scratch("convert-flac");
+    let library = home.join("music");
+    std::fs::create_dir(&library).unwrap();
+    checked(&run(
+        &["config", "library", library.to_str().unwrap()],
+        &home,
+        "",
+    ));
+    let setting = |value: &[&str]| {
+        let output = run(
+            &[&["config", "convert-flac"][..], value].concat(),
+            &home,
+            "",
+        );
+        report(&checked(&output), "config").clone()
+    };
+    let config = setting(&[]);
+    assert_eq!(config["convert_flac"], false);
+    assert_eq!(config["changed"], false);
+    for (value, on, changed) in [
+        ("on", true, true),
+        ("on", true, false),
+        ("off", false, true),
+        ("true", true, true),
+    ] {
+        let config = setting(&[value]);
+        assert_eq!(config["convert_flac"], on, "{value}");
+        assert_eq!(config["changed"], changed, "{value}");
+    }
+    assert_eq!(setting(&[])["convert_flac"], true);
+    let config = report(&checked(&run(&["config", "library"], &home, "")), "config").clone();
+    assert_eq!(
+        config["library"],
+        std::fs::canonicalize(&library).unwrap().to_str().unwrap()
+    );
+}
+
+#[test]
+fn convert_flac_on_needs_ffmpeg_before_anything_else() {
+    let home = scratch("convert-flac-ffmpeg");
+    let empty = home.join("empty-path");
+    std::fs::create_dir(&empty).unwrap();
+    let snapshot = home.join("no-snapshot");
+    let plan = ["plan", "music", "--snapshot", snapshot.to_str().unwrap()];
+    let failure = |output: &Output| {
+        assert_eq!(output.status.code(), Some(1));
+        let records = checked(output);
+        records.last().unwrap()["error"].clone()
+    };
+    // Off by default: the plan fails on its missing snapshot, not on FFmpeg.
+    let error = failure(&run_with(&plan, &home, "", &[("PATH", &empty)]));
+    assert!(!error.to_string().contains("FFmpeg"), "{error}");
+    checked(&run(&["config", "convert-flac", "on"], &home, ""));
+    // On: one plain message says why FFmpeg is needed, how to get it and how
+    // to do without it; the cause says only what is wrong.
+    let error = failure(&run_with(&plan, &home, "", &[("PATH", &empty)]));
+    let message = error["message"].as_str().unwrap();
+    for part in [
+        "which needs FFmpeg",
+        "dnf install ffmpeg-free",
+        "rustunes config convert-flac off",
+    ] {
+        assert!(message.contains(part), "{message}");
+    }
+    assert_eq!(
+        error["causes"],
+        serde_json::json!(["FFmpeg is not installed"])
+    );
+    assert_eq!(
+        error.to_string().matches("needs FFmpeg").count(),
+        1,
+        "{error}"
+    );
+}
+
+#[test]
+fn the_old_flac_to_alac_flag_is_a_usage_error_naming_the_setting() {
+    let home = scratch("flac-to-alac");
+    for args in [
+        &["sync", "--flac-to-alac"][..],
+        &["push", "music", "--flac-to-alac"],
+        &["plan", "music", "--snapshot", "saved", "--flac-to-alac"],
+    ] {
+        let output = run(args, &home, "");
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
+        let records = checked(&output);
+        let result = records.last().unwrap();
+        assert_eq!(result["outcome"], "usage_error", "{args:?}");
+        let message = result["error"]["message"].as_str().unwrap();
+        assert!(
+            message.contains("`--flac-to-alac` is now a setting")
+                && message.contains("rustunes config convert-flac on"),
+            "{message}"
+        );
+    }
+    // Refused before the settings are read: nothing was written.
+    assert!(!home.join("config").exists());
 }
 
 #[test]

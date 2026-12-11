@@ -14,8 +14,9 @@ pub struct PlanRequest<'a> {
     pub output: Option<&'a Path>,
     pub selection: &'a SelectionOptions,
     pub add_only: bool,
-    /// `--flac-to-alac`: plan FLAC additions as ALACs converted from them.
-    pub flac_to_alac: bool,
+    /// The `convert-flac` setting: plan FLAC additions as ALACs converted
+    /// from them.
+    pub convert_flac: bool,
 }
 pub struct PlanResult {
     pub add_only: bool,
@@ -63,7 +64,7 @@ pub(super) fn run(request: PlanRequest<'_>, engine: &Engine) -> Result<PlanResul
         }
         Ok(())
     })?;
-    sources.flac_to_alac = request.flac_to_alac;
+    sources.convert_flac = request.convert_flac;
     let candidates = candidates::generate(&sources, &snapshot.catalog, journal.as_ref())?;
     engine.emit(Event::ComparingSources)?;
     let plan = additive::build_from_snapshot(

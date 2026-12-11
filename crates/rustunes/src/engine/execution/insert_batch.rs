@@ -93,8 +93,8 @@ pub(crate) struct Member {
     /// its bytes, read back after each batch's fresh capture. Otherwise the
     /// batch leaves it out.
     pub(crate) keep_album_image: bool,
-    /// The FLAC `source` was converted from (`--flac-to-alac`), recorded
-    /// with the batch's target.
+    /// The FLAC `source` was converted from (the `convert-flac` setting),
+    /// recorded with the batch's target.
     pub(crate) conversion: Option<crate::engine::state::journal::Conversion>,
     /// `source` is a FLAC (`audio` its reading) that goes as the ALAC
     /// converted from it; `add_all` converts it ahead of its batch.
@@ -264,7 +264,7 @@ pub(crate) fn members(
                             art.cover,
                         )
                     }
-                    (Some(_), _) if row.flac_to_alac => {
+                    (Some(_), _) if row.convert_flac => {
                         bail!("{} is not a FLAC to convert", row.relative_path)
                     }
                     (None, Some(source)) => {
@@ -296,7 +296,7 @@ pub(crate) fn members(
                     cover,
                     keep_album_image: false,
                     conversion: None,
-                    convert: row.flac_to_alac,
+                    convert: row.convert_flac,
                 });
             }
             // Sync sends metadata updates after the batches.
@@ -1103,7 +1103,7 @@ pub(crate) async fn add_all(
         None => {
             ensure!(
                 members.iter().all(|m| !m.convert),
-                "sending a FLAC as ALAC needs FFmpeg (--flac-to-alac)"
+                "sending a FLAC as ALAC needs FFmpeg"
             );
             None
         }

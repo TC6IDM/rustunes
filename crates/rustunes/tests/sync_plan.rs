@@ -27,7 +27,7 @@ fn observer_error_stops_planning_before_reading_the_snapshot() {
         output: None,
         selection: &selection,
         add_only: true,
-        flac_to_alac: false,
+        convert_flac: false,
     });
     assert_eq!(result.err().unwrap().to_string(), "frontend output closed");
     assert!(!path.exists());

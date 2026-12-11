@@ -120,7 +120,8 @@ phone runs. Names in examples are placeholders.
   session verifier refuses when such a file appears, changes or goes between
   its two captures, and names the entry.
 - **No transcoding by default.** A file is sent as it is. The one exception
-  for audio is FLAC to ALAC, behind an explicit flag (section 9.5). A PNG,
+  for audio is FLAC to ALAC, behind a setting that is off by default
+  (section 9.5). A PNG,
   GIF, BMP or TIFF cover is sent as a JPEG of the same raster, because the
   phone keeps only JPEG covers (section 9.3).
 - **No claim about what iOS can play.** The tool's source profiles are
@@ -142,7 +143,7 @@ reason the research gave.
 | Tag edits to tracks the tool did not insert | Not owned (section 4.8) |
 | Prune with a filtered or partial selection | An omitted file is not a deletion request. Only the exact original, non-empty, unfiltered directory can authorise a prune |
 | A mirroring removal from an empty library, or while a library file cannot be read | An unmounted or emptied directory is not a request to empty the phone. Nothing is removed and the sync stops (section 4.5) |
-| Sources outside a verified format profile | Layer I and II MPEG audio, protected files, containers the phone does not list, pictures other than JPEG, PNG, GIF, BMP or TIFF, files over 64 MiB, sample rates and depths beyond the phone's advertised limits (section 9). Such a source is left out with its reason and the rest is sent (section 4.1), as is, under `--flac-to-alac`, a FLAC deeper than 24 bits or with more than two channels (section 9.5) |
+| Sources outside a verified format profile | Layer I and II MPEG audio, protected files, containers the phone does not list, pictures other than JPEG, PNG, GIF, BMP or TIFF, files over 64 MiB, sample rates and depths beyond the phone's advertised limits (section 9). Such a source is left out with its reason and the rest is sent (section 4.1), as is, with `convert-flac` on, a FLAC deeper than 24 bits or with more than two channels (section 9.5) |
 | Replacing album or artist groups wholesale | The phone finds a group by the first level of an ICU collation key of its name, so case and accents fold (`_CreateGroupingKeyFromCharacters`, `0x1d1a6fe10`, 24B119). On iOS 18.7.12 and 27.2 a later session looks for an album artist by its `artist_pid` first (`ML3ITunesSyncArtistImportItem::getDeduplicationPredicates`, 24B119 `0x1d1ab6cdc`, 18.7.12 `0x1b11b1fbc`). A new pid sent with an existing name lands in the existing row, which takes the new pid as its sync ID (`ML3ImportSession::_addAlbumArtist`, `0x1d1b51b18`, 24B119; chapter 04, sections 3.2 and 7.1). The phone collects emptied groups itself. The tool never edits a group it does not need to. Its own name comparison is narrower than the phone's: equal names, or equal ignoring ASCII case when both are ASCII (section 4.3) |
 | Adding a track to an album or album artist the phone made itself (sync ID 0) | What the phone does when a sync names a new PID with such a group's name is not known. The track is a grouping conflict, as with an ambiguous group, and a metadata edit refuses to join such a group. DESIGN, refusal verified in tests |
 | Operation files above 500 operations | `--batch-size` counts operations and is at most 499, so with `update_db_info` no staged file exceeds the 500 operations Apple's host puts in one file; metadata sessions are packed to the same bound, and a Clear of more than 499 playlists is refused (section 5.1). Insert and removal sessions of 200 and of 499 are verified on the phone, and 499 is the default. What the phone does with a session of several operation files has not been run, so none is staged (its code reads them in name order inside one import session, chapter 02, section 8.1) |
@@ -591,7 +592,7 @@ Notes:
   only an explicit `pull` turns such a match into a binding (section 4.8).
 - **A converted FLAC matches its ALAC track.** A FLAC whose audio the journal
   links to an active ALAC track converted from it plans as that track (Keep,
-  or an Update of changed tags), with or without `--flac-to-alac` (section
+  or an Update of changed tags), whether `convert-flac` is on or off (section
   9.5).
 - **Plausible but unproven matches are left out.** An MP3 without matching
   audio whose title, artist or album and duration (within a second) match a
@@ -1084,7 +1085,7 @@ The table lists what was observed on the phone and what the tool does.
 | Metadata batch, killed at the first Progress | Rolled back | **NotApplied**. CONFIRMED |
 | Any batch, killed after staging its operation pair, before FinishedSyncingMetadata | Applied nothing and kept the pair in `iTunes_Control/Sync/Media` | `resume` proves the pair its own and never finished, removes it and settles **NotApplied** (section 7.2). CONFIRMED, the removal included, for an insert, removal and metadata batch and a single cover |
 | Metadata batch, killed at SyncFinished | Applied | **Verified**. CONFIRMED |
-| Insert batch with `--flac-to-alac`, killed two seconds in, its conversion directory then deleted as a reboot would | Applied | `resume` converts the FLAC again, requires the bytes the batch sent, and settles **Verified**. CONFIRMED |
+| Insert batch converting FLACs (`convert-flac` on), killed two seconds in, its conversion directory then deleted as a reboot would | Applied | `resume` converts the FLAC again, requires the bytes the batch sent, and settles **Verified**. CONFIRMED |
 | A rolled-back or never-sent removal batch while the process lives | Rolled back | The run retries once as a new batch from fresh state. A second such result stops the run. Unit tests only. OPEN on the phone |
 | Failed observation after a removal | Applied or not | Retried up to three times before the run stops |
 | Process dies between batches | Library partway through | Run the same command again: it settles the unfinished batch, then selects from fresh state |
@@ -1769,7 +1770,7 @@ Every profile:
 | ALAC | Unprotected ALAC in M4A, mono or stereo, 16, 20, 24 or 32 bits, any rate the phone plays | Protected files, tracks not covering the media data exactly, compilations without a true compilation tag and an explicit non-empty album artist |
 | MP3, insert batch | MPEG-1, 2 and 2.5 Layer III, up to 48 kHz and 320 kb/s, mono or stereo, constant or variable rate, optional Info, Xing or VBRI frame, projected tags, one front cover, new groups or groups on the phone. Sent by insert batch only, with Apple's timing and gapless fields | Layers I and II (Apple's sync refuses them too) |
 | AAC, HE-AAC, HE-AAC v2, xHE-AAC in M4A | Within the phone's limits (AAC to 96 kHz, HE-AAC to 192 kHz, xHE to 96 kHz mono or stereo). Sample range from the edit list, encoder delay and padding as gapless fields | Protected `.m4p`, other containers |
-| FLAC | Mono or stereo, every sample. With `--flac-to-alac`, sent as ALAC instead (section 9.5) | Over the phone's limits |
+| FLAC | Mono or stereo, every sample. With `convert-flac` on, sent as ALAC instead (section 9.5) | Over the phone's limits |
 | WAV, AIFF, AIFF-C (`NONE`, `twos`, `sowt`) | Integer PCM up to 24 bits, mono or stereo | Floating point, over the limits |
 
 Not targeted: Opus, Ogg, WMA, CAF, ADTS, AC-3 and E-AC-3, Audible, protected
@@ -1875,8 +1876,8 @@ the host and sent as the baseline JPEG a PNG would give, as Apple's sync
 converts such a cover to PNG and the phone keeps no PNG. A file's only picture
 is its cover whatever its type (FFmpeg marks an attached picture "other" by
 default), and a file with several pictures and not exactly one front cover
-goes without a cover; the file is sent unchanged either way. Under
-`--flac-to-alac` FFmpeg copies a FLAC's only JPEG or PNG picture, and any
+goes without a cover; the file is sent unchanged either way. With
+`convert-flac` on, FFmpeg copies a FLAC's only JPEG or PNG picture, and any
 other cover is written into the ALAC as the JPEG that is sent. A picture that
 declares no type (an empty MIME type, or a bare `image/`, as ID3v2.3 and some
 FLAC taggers write it) is read from its bytes (a declared type that
@@ -1885,7 +1886,7 @@ it is written into the ALAC as that JPEG too. CONFIRMED on
 the phone: a GIF cover of an MP3 and a BMP cover of an ALAC were sent as JPEG
 and verified, as was an MP3's only JPEG marked "other", and an MP3 with two
 unmarked pictures went without a cover. DESIGN, tests only: a TIFF cover, and
-a FLAC picture other than JPEG or PNG under `--flac-to-alac`.
+a FLAC picture other than JPEG or PNG converted with `convert-flac` on.
 
 #### The ffmpeg batch-decode decision
 
@@ -1967,12 +1968,21 @@ Checked by hand with FFmpeg 8.1:
 
 The design:
 
-- **Flag and check.** `--flac-to-alac` on `sync`, `push` and `plan` (dry runs
-  and change plans included). Right after parsing its arguments, before
-  discovery or any other work, the tool requires FFmpeg on the path with the
-  ALAC encoder and the FLAC and ALAC decoders, and stops with an install hint
-  without them. A plan records the flag, so `apply` and saved-plan rebuilding
-  replay it, and each converted addition is shown as FLAC to ALAC.
+- **Setting and check.** The host setting `convert-flac`, set with
+  `config convert-flac on|off` and kept in the host's configuration as
+  `convert_flac` (absent means off), applies to `sync`, `push` and `plan`
+  (dry runs and change plans included); no flag turns it on for a single run.
+  The `--flac-to-alac` flag earlier versions took is refused as a usage error
+  that names the setting. The setting is read once per run. While it is on,
+  right after parsing its arguments, before discovery or any other work, the
+  tool requires FFmpeg on the path with the ALAC encoder and the FLAC and ALAC
+  decoders, and stops with an install hint, and how to turn the setting off,
+  without them. A plan records the choice under the setting's own name
+  (`convert_flac`, in the plan and in each converted row), so `apply` and
+  saved-plan rebuilding replay it whatever the setting is then, and each
+  converted addition is shown as FLAC to ALAC. A plan an earlier version saved
+  names it `flac_to_alac`; rebuilt, it no longer matches, so it is refused and
+  must be planned again.
 - **Conversion.** FFmpeg runs directly, never through a shell, with its
   bit-exact flags, and copies only the audio (as ALAC) and the one front cover.
   Every tag (title, artist, album, album artist, genre, composer, copyright,
@@ -2311,7 +2321,7 @@ command may write several reports: `sync` writes `removal`, `plan` and `sync`.
 | `validation` | `validate` | As `validate --json` prints it. |
 | `scan` | `scan` | As `scan --json` prints it. |
 | `cache_statistics`, `cache_prune` | `cache stats`, `cache prune` | As `--json` prints them. |
-| `config` | `config library` | `file`, `library` (`null` when unset), `changed` |
+| `config` | `config library`, `config convert-flac` | `file`, `changed`, and `library` (`null` when unset) or `convert_flac` |
 | `completions` | `completions` | `shell`, `script` |
 | `probe` | `probe` | `frames` (`command`, `payload_bytes`), `sync_allowed`, `ping_sent`, `pong`, `pong_session`, `trace_dir`, `message` |
 | `syslog` | `syslog` | `lines`, `output`, `message` |
@@ -2402,8 +2412,8 @@ Known limits (all DESIGN unless noted):
   tail search), and the Sound Check energy Apple sends for an MP3 is not
   derived.
 - A file with several pictures and not exactly one front cover goes without a
-  cover. A TIFF cover, and a FLAC picture other than JPEG or PNG under
-  `--flac-to-alac`, are sent as JPEG by design but have not been on the phone
+  cover. A TIFF cover, and a FLAC picture other than JPEG or PNG with
+  `convert-flac` on, are sent as JPEG by design but have not been on the phone
   (section 9.3). CMYK and 12-bit JPEGs would be sent unchanged, as Apple's
   sync sends them, but neither has been on the phone.
 - A non-ALAC track already on the phone without its cover (one `push` left
@@ -2499,7 +2509,8 @@ These were decided and tested, not discovered:
 - the window rule for playback between runs (section 7.3);
 - one FFmpeg per group of covers, and PNG covers sent as the tool's JPEG
   (section 9.3);
-- FLAC to ALAC behind a flag, with the PCM compared and a journal link
+- FLAC to ALAC behind a setting, off by default, with the PCM compared and a
+  journal link
   (section 9.5);
 - one JSON record per line for other programs, from `start` to `result`
   (section 10).

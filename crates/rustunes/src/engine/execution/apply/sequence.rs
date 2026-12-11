@@ -90,7 +90,7 @@ mod tests {
             projected: None,
             mp3: None,
             mp3_insertion: None,
-            flac_to_alac: false,
+            convert_flac: false,
             validation_issues: vec![],
             matches: vec![],
             artwork: ArtworkDecision::NoSourceCoverPreserveExisting,

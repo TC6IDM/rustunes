@@ -133,7 +133,8 @@ pub struct InsertTarget {
     pub content: Content,
     pub new_album_pid: Option<u64>,
     pub new_artist_pid: Option<u64>,
-    /// The FLAC this target's ALAC was converted from (`sync --flac-to-alac`).
+    /// The FLAC this target's ALAC was converted from (the `convert-flac`
+    /// setting).
     pub conversion: Option<Conversion>,
     /// The absolute path of the file this target is sent from (a converted
     /// FLAC's own path). Its binding keeps it as the track's source, so

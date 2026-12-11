@@ -31,7 +31,7 @@ fn artwork_proposals_disclose_exact_potential_recent_resets_but_keeps_do_not() {
         projected: None,
         mp3: None,
         mp3_insertion: None,
-        flac_to_alac: false,
+        convert_flac: false,
         validation_issues: Vec::new(),
         matches: Vec::new(),
         artwork: ArtworkDecision::NoSourceCoverPreserveExisting,
@@ -2358,22 +2358,22 @@ impl ConvertedFlac {
         }
     }
     /// The source directory holding only `bytes` as `song.flac`.
-    fn sources(&self, bytes: &[u8], flac_to_alac: bool) -> SourceCollection {
+    fn sources(&self, bytes: &[u8], convert_flac: bool) -> SourceCollection {
         let root = self.temp.0.join("source");
         fs::write(root.join("song.flac"), bytes).unwrap();
         let mut sources = inspect(&select(&root, &SelectionOptions::default()).unwrap()).unwrap();
-        sources.flac_to_alac = flac_to_alac;
+        sources.convert_flac = convert_flac;
         sources
     }
     fn plan_with(
         &self,
         bytes: &[u8],
-        flac_to_alac: bool,
+        convert_flac: bool,
         journal: &Journal,
         candidates: &BTreeMap<String, Candidate>,
     ) -> Plan {
         build(
-            &self.sources(bytes, flac_to_alac),
+            &self.sources(bytes, convert_flac),
             &self.catalog,
             &self.index,
             &self.identity,
@@ -2385,8 +2385,8 @@ impl ConvertedFlac {
         )
         .unwrap()
     }
-    fn plan(&self, bytes: &[u8], flac_to_alac: bool) -> Plan {
-        self.plan_with(bytes, flac_to_alac, &self.journal, &BTreeMap::new())
+    fn plan(&self, bytes: &[u8], convert_flac: bool) -> Plan {
+        self.plan_with(bytes, convert_flac, &self.journal, &BTreeMap::new())
     }
 }
 
@@ -2402,10 +2402,10 @@ fn a_flac_sent_as_alac_stays_its_track_with_or_without_the_flag() {
             "{}",
             serde_json::to_string(&row.decision).unwrap()
         );
-        assert!(!plan.has_conflicts() && !row.flac_to_alac);
-        assert_eq!(plan.flac_to_alac, flag);
+        assert!(!plan.has_conflicts() && !row.convert_flac);
+        assert_eq!(plan.convert_flac, flag);
         assert_eq!(
-            serde_json::to_value(&plan).unwrap().get("flac_to_alac"),
+            serde_json::to_value(&plan).unwrap().get("convert_flac"),
             flag.then_some(&json!(true))
         );
         let [found] = &row.matches[..] else {
@@ -2562,7 +2562,7 @@ fn a_new_flac_with_the_flag_is_planned_as_an_alac_addition() {
         panic!("{}", serde_json::to_string(&row.decision).unwrap());
     };
     assert_eq!(path, "iTunes_Control/Music/F39/ABCD.m4a");
-    assert!(row.flac_to_alac && plan.flac_to_alac);
+    assert!(row.convert_flac && plan.convert_flac);
     let assessment = row.mp3_insertion.as_ref().unwrap();
     assert_eq!(assessment.insertion_route, Some("insert_batch"));
     assert_eq!(
@@ -2570,7 +2570,7 @@ fn a_new_flac_with_the_flag_is_planned_as_an_alac_addition() {
         "checked_lossless_flac_to_alac_conversion"
     );
     assert_eq!(
-        serde_json::to_value(row).unwrap()["flac_to_alac"],
+        serde_json::to_value(row).unwrap()["convert_flac"],
         json!(true)
     );
     // The FLAC's own extension is no ALAC destination.
@@ -2594,10 +2594,10 @@ fn a_new_flac_with_the_flag_is_planned_as_an_alac_addition() {
     let row = &plan.sources[0];
     assert!(matches!(&row.decision, Decision::Add { path, .. } if path.ends_with(".flac")));
     assert!(
-        !row.flac_to_alac
+        !row.convert_flac
             && serde_json::to_value(row)
                 .unwrap()
-                .get("flac_to_alac")
+                .get("convert_flac")
                 .is_none()
     );
     // Generated candidates follow the flag.
@@ -2760,7 +2760,7 @@ fn a_refused_flac_is_left_out_and_the_rest_of_its_album_goes_together() {
         })
         .collect();
     let mut sources = inspect(&select(&root, &SelectionOptions::default()).unwrap()).unwrap();
-    sources.flac_to_alac = true;
+    sources.convert_flac = true;
     let evidence = Some(JournalEvidence {
         journal: &empty,
         identity: &f.scope,
@@ -2820,7 +2820,7 @@ fn a_refused_flac_is_left_out_and_the_rest_of_its_album_goes_together() {
         one.artwork,
         ArtworkDecision::UnavailableUntilSourceValidated
     ));
-    assert!(!one.flac_to_alac && one.managed_audio_replacement.is_none());
+    assert!(!one.convert_flac && one.managed_audio_replacement.is_none());
     // The others share one new album and artist, opened by the first of them.
     let (
         Decision::Add {
@@ -2850,7 +2850,7 @@ fn a_refused_flac_is_left_out_and_the_rest_of_its_album_goes_together() {
         ("00000000000003ff", "00000000000003ff")
     );
     for row in [two, three] {
-        assert!(row.flac_to_alac);
+        assert!(row.convert_flac);
         assert!(matches!(
             row.artwork,
             ArtworkDecision::NoSourceCoverPreserveExisting
@@ -2953,7 +2953,7 @@ fn a_flac_the_flag_cannot_convert_is_skipped_without_holding_the_plan() {
             "{}",
             serde_json::to_string(&row.decision).unwrap()
         );
-        assert!(row.managed_audio_replacement.is_none() && !row.flac_to_alac);
+        assert!(row.managed_audio_replacement.is_none() && !row.convert_flac);
         assert_eq!(plan.preserved_unmatched_device_tracks, ["ffffffffffffffff"]);
         assert!(!plan.has_conflicts());
         let counts = plan.decision_counts();
@@ -2995,7 +2995,7 @@ fn a_managed_match_without_a_proven_cover_has_its_cover_sent_again() {
             projected: None,
             mp3: None,
             mp3_insertion: None,
-            flac_to_alac: false,
+            convert_flac: false,
             validation_issues: Vec::new(),
             matches: vec![ExistingMatch {
                 track_id: "0000000000000001".into(),

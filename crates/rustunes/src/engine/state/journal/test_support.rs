@@ -475,3 +475,87 @@ pub fn identity() -> Identity {
     )
     .unwrap()
 }
+
+/// A capture saved as a run saves it, under `directory`, of a phone
+/// `record` initialised (`device` its digest) that holds no track.
+pub fn initialised_capture(
+    directory: &Path,
+    device: &[u8; 32],
+    record: &crate::engine::state::init_record::InitRecord,
+) -> crate::engine::state::snapshot::Snapshot {
+    let hex = |bytes: &[u8]| music_protocol::protocol::transfer::hex(bytes);
+    for path in [directory.to_path_buf(), directory.join("catalog")] {
+        std::fs::DirBuilder::new().mode(0o700).create(path).unwrap();
+    }
+    let database = directory.join("catalog/MediaLibrary.sqlitedb");
+    music_protocol::test_support::catalogue::copy_closed_collection_fixture(&database);
+    let connection = rusqlite::Connection::open(&database).unwrap();
+    connection
+        .execute_batch(&format!(
+            "UPDATE db_info SET db_pid={};
+             DELETE FROM item; DELETE FROM item_extra; DELETE FROM item_store;
+             DELETE FROM item_state; DELETE FROM item_stats;",
+            record.database_pid as i64
+        ))
+        .unwrap();
+    connection.close().unwrap();
+    let catalog =
+        music_protocol::catalogue::sqlite::read_snapshot(&database, None, &std::env::temp_dir())
+            .unwrap();
+    assert!(catalog.tracks().is_empty());
+    let prefs = record.prefs("rustunes").unwrap().raw;
+    let library = music_protocol::catalogue::identity::parse(&prefs).unwrap();
+    let hashes = catalog.source_hashes();
+    let index = serde_json::json!({
+        "schema":"rustunes.device-audio-index","complete":true,
+        "identity":{"device_identifier_sha256":hex(device),
+            "library_identity_sha256":hex(&library.binding_sha256())},
+        "catalog":{"database_sha256":hex(&hashes.database),"database_bytes":hashes.database_bytes,
+            "wal_sha256":null,"wal_bytes":null,"persisted_media_anchor":catalog.persisted_media_anchor()},
+        "track_count":0,"total_bytes":0,"alac_track_count":0,"other_track_count":0,
+        "records":[],"other_records":[],"unfilled_records":[],
+        "encoded_audio_kind":"encoded-alac-not-pcm","progress_sha256":hex(&<sha2::Sha256 as sha2::Digest>::digest(b"progress")),
+        "completed_unix_time_ns":"1","fresh_prefs_before_after_components_equal":true,
+        "atomic_snapshot_claim":false,"catalog_metadata":{},
+    });
+    for name in [
+        "before-iTunesPrefs",
+        "before-iTunesPrefs.plist",
+        "after-iTunesPrefs",
+        "after-iTunesPrefs.plist",
+    ] {
+        fs::write(directory.join(name), &prefs).unwrap();
+    }
+    fs::write(
+        directory.join("complete-index.json"),
+        serde_json::to_vec(&index).unwrap(),
+    )
+    .unwrap();
+    fs::write(directory.join("progress.jsonl"), b"progress").unwrap();
+    for file in fs::read_dir(directory)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .chain([database])
+    {
+        if file.is_file() {
+            std::fs::set_permissions(
+                file,
+                <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o600),
+            )
+            .unwrap();
+        }
+    }
+    crate::engine::state::snapshot::open(directory).unwrap()
+}
+
+/// A capture of a phone holding no track that `init` prepared from another
+/// state directory, and the state directory `t/state` beside it, which holds
+/// nothing for that phone yet.
+pub fn elsewhere_capture(t: &Temp) -> (crate::engine::state::snapshot::Snapshot, PathBuf) {
+    let device = [7; 32];
+    // Another state directory's record: the capture's library and database.
+    let record =
+        crate::engine::state::init_record::load_or_create(&t.0.join("elsewhere"), &device).unwrap();
+    let saved = initialised_capture(&t.0.join("capture"), &device, &record);
+    (saved, t.0.join("state"))
+}

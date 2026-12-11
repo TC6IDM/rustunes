@@ -83,7 +83,7 @@ fn row(path: &str, decision: Decision) -> additive::SourceDecision {
         projected: None,
         mp3: None,
         mp3_insertion: None,
-        flac_to_alac: false,
+        convert_flac: false,
         validation_issues: Vec::new(),
         matches: Vec::new(),
         artwork: ArtworkDecision::NoSourceCoverPreserveExisting,
@@ -125,7 +125,7 @@ pub(crate) fn sync(rows: Vec<additive::SourceDecision>) -> additive::Plan {
         schema: "rustunes.additive-plan",
         mode: "additive_dry_run",
         preserve_existing_tracks: false,
-        flac_to_alac: false,
+        convert_flac: false,
         source_root: "/music".into(),
         selection: additive::SelectionScope {
             base_directory: "/music".into(),
@@ -315,7 +315,7 @@ fn a_saved_plan_pins_its_removals_replacements_additions_and_updates() {
     let plan = ChangePlan {
         schema: SCHEMA,
         action: Action::ReplaceChanged.as_str(),
-        flac_to_alac: false,
+        convert_flac: false,
         source_root: "/music".into(),
         selection: Scope {
             recursive: true,

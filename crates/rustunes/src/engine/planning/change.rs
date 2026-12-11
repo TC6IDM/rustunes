@@ -96,9 +96,9 @@ impl Action {
 pub struct ChangePlan {
     pub schema: &'static str,
     pub action: &'static str,
-    /// `--flac-to-alac`: the sync sends each new FLAC as an ALAC.
+    /// The `convert-flac` setting: the sync sends each new FLAC as an ALAC.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
-    pub flac_to_alac: bool,
+    pub convert_flac: bool,
     pub source_root: String,
     pub selection: Scope,
     pub device_sha256: String,
@@ -412,7 +412,7 @@ pub struct Request<'a> {
     pub journal: Option<&'a Path>,
     pub output: Option<&'a Path>,
     pub selection: &'a SelectionOptions,
-    pub flac_to_alac: bool,
+    pub convert_flac: bool,
 }
 
 pub struct Planned {
@@ -445,7 +445,7 @@ pub(crate) fn run(request: Request<'_>, engine: &Engine) -> Result<Planned> {
         request.action,
         &source,
         request.selection,
-        request.flac_to_alac,
+        request.convert_flac,
         &saved,
         journal.as_ref().map(|journal| JournalEvidence {
             journal,
@@ -482,7 +482,7 @@ pub struct Loaded {
     pub action: Action,
     pub source: PathBuf,
     pub selection: SelectionOptions,
-    pub flac_to_alac: bool,
+    pub convert_flac: bool,
     pub plan_sha256: [u8; 32],
     pub pinned: Pinned,
 }
@@ -518,7 +518,7 @@ pub(crate) fn load(
         include: selectors(&scope["include"])?,
         exclude: selectors(&scope["exclude"])?,
     };
-    let flac_to_alac = match saved.get("flac_to_alac") {
+    let convert_flac = match saved.get("convert_flac") {
         None => false,
         Some(value) => value.as_bool().context("invalid FLAC conversion policy")?,
     };
@@ -537,7 +537,7 @@ pub(crate) fn load(
         action,
         &source,
         &selection,
-        flac_to_alac,
+        convert_flac,
         &saved_snapshot,
         journal.as_ref().map(|journal| JournalEvidence {
             journal,
@@ -555,7 +555,7 @@ pub(crate) fn load(
         action,
         source,
         selection,
-        flac_to_alac,
+        convert_flac,
         plan_sha256: sha2::Sha256::digest(&bytes).into(),
         pinned,
     })
@@ -580,7 +580,7 @@ pub(crate) fn build(
     action: Action,
     root: &Path,
     options: &SelectionOptions,
-    flac_to_alac: bool,
+    convert_flac: bool,
     saved: &snapshot::Snapshot,
     journal: Option<JournalEvidence<'_>>,
     engine: &Engine,
@@ -621,7 +621,7 @@ pub(crate) fn build(
         }
         Ok(())
     })?;
-    sources.flac_to_alac = flac_to_alac;
+    sources.convert_flac = convert_flac;
     let candidates = candidates::generate(&sources, &saved.catalog, journal.map(|j| j.journal))?;
     engine.emit(Event::ComparingSources)?;
     let sync = additive::build_from_snapshot(
@@ -842,7 +842,7 @@ pub(crate) fn build(
             file_bytes: row.source_file_bytes,
             source_file_sha256: row.source_file_sha256.clone(),
             codec: match &row.mp3 {
-                Some(_) if row.flac_to_alac => "flac → alac",
+                Some(_) if row.convert_flac => "flac → alac",
                 Some(s) => s.codec,
                 None => "alac",
             },
@@ -953,7 +953,7 @@ pub(crate) fn build(
     Ok(ChangePlan {
         schema: SCHEMA,
         action: action.as_str(),
-        flac_to_alac,
+        convert_flac,
         source_root: root.to_string_lossy().into_owned(),
         selection,
         device_sha256: hex(&saved.identity.device_identifier_sha256),

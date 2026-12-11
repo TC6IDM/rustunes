@@ -77,7 +77,7 @@ from the protocol analysis to the code.
 | **An iPhone** paired with and trusting this computer | Required | See [Supported phones](#supported-phones) and [Getting started](#getting-started). |
 | **An iPhone synced once**, by Finder, Apple Devices, iTunes or `rustunes init` | Required | rustunes uses the music library identity a sync leaves on the phone. A phone no computer has synced stops with `iTunes_Control/iTunes/iTunesPrefs is not on the iPhone`: run [`rustunes init`](#rustunes-init) once to prepare it. |
 | **usbmuxd** | Required | Talks to the phone over USB, and saves the pairing record that Wi-Fi uses too. Most distributions start it automatically when an iPhone is plugged in. |
-| **FFmpeg** on `PATH` | Required to send covers | Verifies covers on the phone. Also used by `--flac-to-alac` and `validate --decode`. Without it, a sync that has covers to send stops before sending anything. |
+| **FFmpeg** on `PATH` | Required to send covers | Verifies covers on the phone. Also used by [`config convert-flac on`](#rustunes-config-convert-flac-onoff) and `validate --decode`. Without it, a sync that has covers to send stops before sending anything. |
 | **libimobiledevice tools** (`idevicepair`) | Optional | Only needed if the phone never shows the **Trust** prompt. |
 | **The phone and computer on the same network** | For Wi-Fi only | The phone is found by Bonjour (mDNS). If your network or firewall blocks it, give the phone's address with `--wifi-address`. |
 
@@ -379,7 +379,7 @@ describes each in full. The sections below cover every command and flag.
 
 | Task | Commands |
 | --- | --- |
-| [Sync](#sync) | `sync`, `push`, `pull`, `init`, `config library` |
+| [Sync](#sync) | `sync`, `push`, `pull`, `init`, `config library`, `config convert-flac` |
 | [Remove tracks](#removing-tracks) | `delete`, `prune`, `clear` |
 | [Edit tracks on the phone](#editing-tracks-on-the-phone) | `metadata set`, `metadata plan`, `artwork` |
 | [Look at the phone](#looking-at-the-phone) | `device list`, `device info`, `library list`, `library show`, `library stats`, `catalog` |
@@ -441,12 +441,14 @@ library (listed and confirmed first).
 | `--recursive` | Mirror the library's subfolders too. A track sent from a subfolder stays on the phone when you later sync without `--recursive`. |
 | `--replace-changed` | Also replace tracks whose audio changed at the same path, or whose file cleared its genre or composer: remove the old track, send the new one. |
 | `--replace-library` | Remove every track from the phone, then send the whole library again, as one resumable operation. Refused while any file would be skipped. |
-| `--flac-to-alac` | Send each new FLAC as ALAC, converted with FFmpeg and checked to decode to exactly the same audio. |
 | `--batch-size N` | See [shared options](#options-shared-by-many-commands). |
 | `--yes` | Don't ask before removals, a replacement, or removing leftover song files. |
 | `--seconds N` | Time limit for reading the phone's library. |
 | `--host-name NAME`, `--state-dir DIR` | See [shared options](#options-shared-by-many-commands). |
 | `--journal DIR` | Use a journal created by `apply` instead of the automatic one. |
+
+To send FLACs as ALAC, turn on
+[`config convert-flac`](#rustunes-config-convert-flac-onoff).
 
 `sync` also looks for leftover song files: files on the phone that no song
 uses, such as the file of a song deleted while it was still being copied. If
@@ -478,12 +480,14 @@ Tracks already on the phone keep their audio and tags, and nothing is removed.
 | `--dry-run` | List what would be sent and skipped, and save the plan. Nothing is sent. |
 | `--recursive` | Send the files in subfolders too. |
 | `--include PATH`, `--exclude PATH` | Choose files within the folder. Repeatable. |
-| `--flac-to-alac` | Send each new FLAC as ALAC, as for `sync`. |
 | `--batch-size N` | See [shared options](#options-shared-by-many-commands). |
 | `--snapshot DIR` | Plan from a saved snapshot; the phone's current state is still checked before anything is sent. Refused when rustunes' records must first be carried forward (run `pull`). |
 | `--seconds N` | Time limit for reading the phone's library. |
 | `--host-name NAME`, `--state-dir DIR` | See [shared options](#options-shared-by-many-commands). |
 | `--journal DIR` | Use a journal created by `apply` instead of the automatic one. |
+
+To send FLACs as ALAC, turn on
+[`config convert-flac`](#rustunes-config-convert-flac-onoff).
 
 #### `rustunes pull`
 
@@ -546,6 +550,18 @@ seen on a phone with Apple Devices).
 
 Set the library folder that `sync` mirrors and that `push`, `pull` and `plan`
 use by default. Without `DIR`, print the current one.
+
+#### `rustunes config convert-flac [on|off]`
+
+With `on`, `sync` and `push` send each new FLAC as ALAC, converted with FFmpeg
+and checked to decode to exactly the same audio, and `plan` plans them that
+way. With `off`, the default, FLACs are sent as they are. Without a value,
+print the setting. Songs already on the phone stay as they are either way.
+While it is on, these commands check for FFmpeg first and stop before anything
+else if it is missing.
+
+This setting replaces the `--flac-to-alac` option of earlier versions, which
+is now refused.
 
 ### Removing tracks
 
@@ -755,11 +771,14 @@ changed tags, without removing anything.
 | `--add-remove` | `--add-only` and `--remove-missing` together. |
 | `--replace-changed` | As `sync --replace-changed`. |
 | `--replace-library` | As `sync --replace-library`. |
-| `--flac-to-alac` | As `sync --flac-to-alac`. |
 | `--journal DIR` | The journal to check which tracks rustunes owns. Planning never creates one. |
 | `--output FILE` | Save the full plan as JSON to this new file. |
 | `--json` | Print the plan as JSON. |
 | `--recursive`, `--include PATH`, `--exclude PATH` | Choose files, as for `push`. |
+
+With [`config convert-flac`](#rustunes-config-convert-flac-onoff) on, the plan
+converts each new FLAC to ALAC; `apply` sends it that way even if the setting
+is off by then.
 
 #### `rustunes apply PLAN --snapshot DIR --journal DIR --trace-dir DIR`
 
@@ -801,7 +820,7 @@ phone's library.
 | ALAC | `.m4a` | Mono or stereo, 16, 20, 24 or 32 bits, any sample rate the phone plays |
 | AAC-LC, HE-AAC, HE-AAC v2, xHE-AAC | `.m4a` | Up to 96 kHz (HE-AAC up to 192 kHz) |
 | MP3 | `.mp3` | MPEG-1, 2 or 2.5 Layer III, up to 48 kHz and 320 kb/s, CBR or VBR |
-| FLAC | `.flac` | Mono or stereo; or sent as ALAC with `--flac-to-alac` |
+| FLAC | `.flac` | Mono or stereo; or sent as ALAC with `config convert-flac on` |
 | WAV | `.wav` | Integer PCM up to 24 bits, mono or stereo |
 | AIFF, AIFF-C | `.aif`, `.aiff`, `.aifc` | Integer PCM up to 24 bits, mono or stereo |
 
@@ -825,7 +844,7 @@ hold within the 500 operations Apple's own software writes (one per new or
 removed track). Removals go first, in full batches; the remainder share the
 first batch of new tracks, as Apple's software does.
 
-`--batch-size` takes fewer. With `--flac-to-alac` a batch converts at most 100
+`--batch-size` takes fewer. With `convert-flac` on, a batch converts at most 100
 FLACs, fewer if they would not fit: the conversions need up to twice their size
 in `TMPDIR` (about 4 GB for FLACs of 20 MB). At `--batch-size 1`, each new ALAC
 track goes in a session of its own.
@@ -845,7 +864,7 @@ result. Prompts become records answered on stdin. The format is specified in
 
 | Path | Contents |
 | --- | --- |
-| `~/.config/rustunes/config.json` | The library folder |
+| `~/.config/rustunes/config.json` | The library folder and the `convert-flac` setting |
 | `~/.local/state/rustunes/devices/` | One journal per phone and library: what rustunes sent and verified. For a phone `init` prepared, also its library identity and the name of its latest `init` run |
 | `~/.local/state/rustunes/runs/` | One directory per run: its plan, snapshot and receipts. Trimmed once its work is finished, and removed once no journal needs it. Each phone's latest `init` run is kept whole |
 | `~/.local/state/rustunes/*-cache/` | Fingerprints of local files and phone files already proven |

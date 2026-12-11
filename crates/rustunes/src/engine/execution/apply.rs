@@ -548,7 +548,7 @@ mod codec_gate_tests {
             projected: None,
             mp3: None,
             mp3_insertion: None,
-            flac_to_alac: false,
+            convert_flac: false,
             validation_issues: Vec::new(),
             matches: Vec::new(),
             artwork: ArtworkDecision::NoSourceCoverPreserveExisting,
