@@ -1,6 +1,7 @@
 //! Bounded local media observations and stable fingerprints.
 //! These facts do not confer device execution or application ownership authority.
 
+pub mod artist_id;
 pub mod artwork;
 pub mod artwork_inventory;
 pub mod audio_source;
