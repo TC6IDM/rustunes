@@ -1,3 +1,4 @@
+mod artist_lookup;
 mod cache_view;
 mod change_plan;
 pub(crate) mod completions;
@@ -157,6 +158,26 @@ enum ConfigCommand {
     ConvertFlac {
         #[arg(value_enum)]
         value: Option<OnOff>,
+    },
+    /// Link album artists to Apple Music so the phone shows each one's own picture: on, or off (the default); without a value, print it.
+    ///
+    /// With it on, `sync`, `push` and `plan` look the album artists of your .m4a songs (and of FLACs sent as ALAC) up on Apple Music, which sends Apple the album artist names and song titles they search for, and `sync` and `push` write the IDs they find into the .m4a files. Turning it on asks first; back up your library folder. Turning it off stops the lookups; IDs already on the phone or in your files stay there.
+    LinkArtists {
+        #[arg(value_enum)]
+        value: Option<OnOff>,
+        /// Turn it on without asking.
+        #[arg(long)]
+        yes: bool,
+    },
+    /// The Apple Music store the artist lookups search, as its two-letter country code (us by default). Without a value, print it.
+    StoreCountry { country: Option<String> },
+    /// Set an album artist's Apple Music artist ID by hand: ID, none, or auto; without a value, print or list them.
+    ///
+    /// Pass the number at the end of the artist's music.apple.com link, none (never send one), or auto (look it up again). Without a value, print the artist's setting; without a name, list the artists set by hand.
+    ArtistLink {
+        album_artist: Option<String>,
+        #[arg(value_name = "ID|none|auto")]
+        value: Option<String>,
     },
 }
 
@@ -704,6 +725,19 @@ async fn run_parsed(cli: Cli) -> Result<ExitCode> {
         _ => false,
     };
     let mut device = device_config(&cli)?;
+    let cache = fingerprint_cache(cli.full_readback);
+    if let Ok(state) = default_state_directory() {
+        source_reads::persist(state.join("source-cache"), !cli.full_readback);
+    }
+    // Before discovery and before the phone is reached: a slow lookup never
+    // fixes USB-vs-Wi-Fi transport beforehand or holds a phone session.
+    let links = artist_lookup::before_phone(
+        &cli.command,
+        default_state_directory().ok(),
+        convert_flac,
+        event_observer(deletion_json),
+    )
+    .await?;
     if falls_back_to_wifi(&cli, device.socket_set()) {
         device = device.or_wifi(wifi_memory()).await?;
     }
@@ -723,10 +757,6 @@ async fn run_parsed(cli: Cli) -> Result<ExitCode> {
     }
     let find_first = device.is_wifi() && reaches_phone(&cli.command);
     let engine = configured_engine_output(device, deletion_json);
-    let cache = fingerprint_cache(cli.full_readback);
-    if let Ok(state) = default_state_directory() {
-        source_reads::persist(state.join("source-cache"), !cli.full_readback);
-    }
     if find_first && machine::enabled() {
         machine::phase("find_device", Some("Finding the phone over Wi-Fi".into()))?;
     }
@@ -757,7 +787,7 @@ async fn run_parsed(cli: Cli) -> Result<ExitCode> {
         }
         // Boxed: the commands nest futures deeper than the compiler's layout
         // query limit allows when the binary lays out the whole run.
-        Box::pin(dispatch(cli, &engine, convert_flac))
+        Box::pin(dispatch(cli, &engine, convert_flac, links))
             .await
             .map_err(|error| {
             if device::phone_slept() {
@@ -1062,6 +1092,18 @@ fn usb_config(selected: Option<String>) -> Result<engine::DeviceConfig> {
 fn configured_engine() -> Result<engine::Engine> {
     Ok(configured_engine_output(usb_config(None)?, false))
 }
+fn event_observer(
+    deletion_json: bool,
+) -> impl for<'a> Fn(engine::Event<'a>) -> Result<()> + Send + Sync + 'static {
+    move |event| {
+        logging::event(&event);
+        match event {
+            _ if machine::enabled() => machine::event(&event),
+            engine::Event::Deletion(event) => deletion::event(event, deletion_json),
+            other => progress::write(other),
+        }
+    }
+}
 fn configured_engine_output(device: engine::DeviceConfig, deletion_json: bool) -> engine::Engine {
     engine::Engine::new(
         engine::Config {
@@ -1069,20 +1111,25 @@ fn configured_engine_output(device: engine::DeviceConfig, deletion_json: bool) -
             deadline: None,
             cancelled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         },
-        move |event| {
-            logging::event(&event);
-            match event {
-                _ if machine::enabled() => machine::event(&event),
-                engine::Event::Deletion(event) => deletion::event(event, deletion_json),
-                other => progress::write(other),
-            }
-        },
+        event_observer(deletion_json),
     )
 }
 
 /// Run the parsed command; `convert_flac` is the convert-flac setting
 /// `run_parsed` read for the commands that add songs (`adds_songs`).
-async fn dispatch(cli: Cli, engine: &engine::Engine, convert_flac: bool) -> Result<ExitCode> {
+async fn dispatch(
+    cli: Cli,
+    engine: &engine::Engine,
+    convert_flac: bool,
+    links: Option<artist_lookup::Linked>,
+) -> Result<ExitCode> {
+    let plan_options = engine::PlanOptions {
+        convert_flac,
+        apple_music_artist_ids: links
+            .as_ref()
+            .map(artist_lookup::Linked::ids)
+            .unwrap_or_default(),
+    };
     match cli.command {
         Command::Cache { action } => {
             let directory = fingerprint_cache_directory()?;
@@ -1280,11 +1327,12 @@ async fn dispatch(cli: Cli, engine: &engine::Engine, convert_flac: bool) -> Resu
                         seconds,
                         batch_size: batch_size as usize,
                         dry_run,
-                        convert_flac,
+                        plan_options: &plan_options,
                         pinned: None,
                     },
                     yes,
                     engine,
+                    links.as_ref(),
                 )
                 .await?;
                 return Ok(if success {
@@ -1355,13 +1403,19 @@ async fn dispatch(cli: Cli, engine: &engine::Engine, convert_flac: bool) -> Resu
                     seconds,
                     add_only: false,
                     batch_size: batch_size as usize,
-                    convert_flac,
+                    plan_options: &plan_options,
                     pinned: None,
                     library: Some(&library),
                     removals: &left,
                     leftover_files: Some(&leftovers),
                 })
                 .await?;
+            if !dry_run
+                && result.ready()
+                && let Some(links) = &links
+            {
+                artist_lookup::write_tags(links)?;
+            }
             // A source dropped while it was sent, or a removal left waiting,
             // is a sync that did not finish its work; a planned skip is not.
             return Ok(if removal_ready && result.ready() && result.sent_all() {
@@ -1383,7 +1437,7 @@ async fn dispatch(cli: Cli, engine: &engine::Engine, convert_flac: bool) -> Resu
             include,
             exclude,
         } => {
-            let library = config::load()?.library;
+            let library = config::optional_library()?;
             let path = match path {
                 Some(path) => path,
                 None => config::library()?,
@@ -1411,13 +1465,19 @@ async fn dispatch(cli: Cli, engine: &engine::Engine, convert_flac: bool) -> Resu
                     seconds,
                     add_only: true,
                     batch_size: batch_size as usize,
-                    convert_flac,
+                    plan_options: &plan_options,
                     pinned: None,
                     library: matched.as_deref(),
                     removals: &[],
                     leftover_files: None,
                 })
                 .await?;
+            if !dry_run
+                && result.ready()
+                && let Some(links) = &links
+            {
+                artist_lookup::write_tags(links)?;
+            }
             return Ok(if result.ready() && result.sent_all() {
                 ExitCode::SUCCESS
             } else {
@@ -1433,7 +1493,7 @@ async fn dispatch(cli: Cli, engine: &engine::Engine, convert_flac: bool) -> Resu
             seconds,
             json,
         } => {
-            let library = config::load()?.library;
+            let library = config::optional_library()?;
             let into = match (tracks, into) {
                 (false, _) => None,
                 (true, Some(directory)) => Some(directory),
@@ -1460,6 +1520,19 @@ async fn dispatch(cli: Cli, engine: &engine::Engine, convert_flac: bool) -> Resu
         Command::Config {
             setting: ConfigCommand::ConvertFlac { value },
         } => config::set_convert_flac(value.map(|value| matches!(value, OnOff::On)))?,
+        Command::Config {
+            setting: ConfigCommand::LinkArtists { value, yes },
+        } => config::set_link_artists(value.map(|value| matches!(value, OnOff::On)), yes)?,
+        Command::Config {
+            setting: ConfigCommand::StoreCountry { country },
+        } => config::set_store_country(country.as_deref())?,
+        Command::Config {
+            setting:
+                ConfigCommand::ArtistLink {
+                    album_artist,
+                    value,
+                },
+        } => config::set_artist_link(album_artist.as_deref(), value.as_deref())?,
         Command::Artwork {
             file,
             snapshot,
@@ -1655,7 +1728,7 @@ async fn dispatch(cli: Cli, engine: &engine::Engine, convert_flac: bool) -> Resu
                             journal: journal.as_deref(),
                             output: output.as_deref(),
                             selection: &options,
-                            convert_flac,
+                            plan_options: &plan_options,
                         },
                         json,
                     );
@@ -1668,11 +1741,16 @@ async fn dispatch(cli: Cli, engine: &engine::Engine, convert_flac: bool) -> Resu
                     json,
                     &options,
                     add_only,
-                    convert_flac,
+                    &plan_options,
                 )
             })
             .await
             .context("planning task failed")??;
+            if (machine::enabled() || !json)
+                && let Some(links) = &links
+            {
+                artist_lookup::list(links)?;
+            }
             return Ok(if success {
                 ExitCode::SUCCESS
             } else {
@@ -2004,7 +2082,7 @@ pub(crate) fn plan_command(
     json: bool,
     options: &source_collection::SelectionOptions,
     add_only: bool,
-    convert_flac: bool,
+    plan_options: &engine::PlanOptions,
 ) -> Result<bool> {
     let engine = configured_engine()?;
     let result = engine.plan(engine::PlanRequest {
@@ -2014,7 +2092,7 @@ pub(crate) fn plan_command(
         output,
         selection: options,
         add_only,
-        convert_flac,
+        plan_options,
     })?;
     if machine::enabled() {
         if !result.ready() {

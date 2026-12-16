@@ -1,7 +1,7 @@
 //! Pure ALAC insert encoding, including the composer sort-label rule.
 //! Inputs are observations and proposed opaque IDs. Serializing bytes does not
 //! allocate identities, validate ownership, or grant a device execution permit.
-use crate::media::metadata::Metadata;
+use crate::media::{artist_id::AppleMusicArtistId, metadata::Metadata};
 use anyhow::{Context, Result, ensure};
 use plist::{Dictionary, Value};
 use std::time::SystemTime;
@@ -11,6 +11,51 @@ pub struct Ids {
     pub track: u64,
     pub album: u64,
     pub artist: u64,
+    /// The album artist's Apple Music artist ID, sent as
+    /// `store_info.artist_id` beside `item` (see [`store_info`]).
+    pub apple_music_artist_id: Option<AppleMusicArtistId>,
+}
+
+/// `store_info` holding only `artist_id`, as Apple's host sends for a track
+/// whose sole store value is its artist's Apple Music artist ID. The phone
+/// stores it as the album artist's `store_id` only when the insert creates
+/// that album artist; one it already has keeps its own (docs/02 §9.3).
+pub fn store_info(artist_id: AppleMusicArtistId) -> Value {
+    let mut store = Dictionary::new();
+    store.insert(
+        "artist_id".into(),
+        i64::try_from(artist_id.get())
+            .expect("AppleMusicArtistId fits i64")
+            .into(),
+    );
+    Value::Dictionary(store)
+}
+
+/// The `store_info.artist_id` of the insert in `operation`, a serialized
+/// operation file, if it sends one.
+pub fn sent_apple_music_artist_id(operation: &[u8]) -> Result<Option<AppleMusicArtistId>> {
+    let value = Value::from_reader(std::io::Cursor::new(operation))?;
+    let inserts: Vec<&Dictionary> = value
+        .as_dictionary()
+        .and_then(|d| d.get("operations"))
+        .and_then(Value::as_array)
+        .context("operation file has no operations")?
+        .iter()
+        .filter_map(Value::as_dictionary)
+        .filter(|op| op.get("operation").and_then(Value::as_string) == Some("insert_track"))
+        .collect();
+    ensure!(inserts.len() == 1, "operation file holds no single insert");
+    let Some(store) = inserts[0].get("store_info") else {
+        return Ok(None);
+    };
+    let id = store
+        .as_dictionary()
+        .and_then(|d| d.get("artist_id"))
+        .and_then(Value::as_signed_integer)
+        .and_then(|id| u64::try_from(id).ok())
+        .and_then(AppleMusicArtistId::new)
+        .context("store_info holds no artist ID")?;
+    Ok(Some(id))
 }
 
 /// Exact catalogue identities and the anchor preceding this proposed operation.
@@ -178,6 +223,9 @@ pub fn serialize(
     operation.insert("avformat_info".into(), Value::Dictionary(audio));
     operation.insert("item_stats".into(), Value::Dictionary(stats));
     operation.insert("item".into(), Value::Dictionary(item));
+    if let Some(id) = ids.apple_music_artist_id {
+        operation.insert("store_info".into(), store_info(id));
+    }
     operation.insert("location".into(), Value::Dictionary(location));
     // Ordinary native nonempty Media deltas prepend this identity-only update.
     // Do not manufacture a new catalog identity or add a primary playlist write.

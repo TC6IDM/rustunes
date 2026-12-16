@@ -99,6 +99,10 @@ pub struct ChangePlan {
     /// The `convert-flac` setting: the sync sends each new FLAC as an ALAC.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub convert_flac: bool,
+    /// The `link-artists` setting's answers: the Apple Music artist ID each
+    /// album artist's new M4A songs send.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub apple_music_artist_ids: super::ArtistIds,
     pub source_root: String,
     pub selection: Scope,
     pub device_sha256: String,
@@ -412,7 +416,7 @@ pub struct Request<'a> {
     pub journal: Option<&'a Path>,
     pub output: Option<&'a Path>,
     pub selection: &'a SelectionOptions,
-    pub convert_flac: bool,
+    pub plan_options: &'a super::PlanOptions,
 }
 
 pub struct Planned {
@@ -445,7 +449,7 @@ pub(crate) fn run(request: Request<'_>, engine: &Engine) -> Result<Planned> {
         request.action,
         &source,
         request.selection,
-        request.convert_flac,
+        request.plan_options,
         &saved,
         journal.as_ref().map(|journal| JournalEvidence {
             journal,
@@ -482,7 +486,7 @@ pub struct Loaded {
     pub action: Action,
     pub source: PathBuf,
     pub selection: SelectionOptions,
-    pub convert_flac: bool,
+    pub plan_options: super::PlanOptions,
     pub plan_sha256: [u8; 32],
     pub pinned: Pinned,
 }
@@ -518,10 +522,7 @@ pub(crate) fn load(
         include: selectors(&scope["include"])?,
         exclude: selectors(&scope["exclude"])?,
     };
-    let convert_flac = match saved.get("convert_flac") {
-        None => false,
-        Some(value) => value.as_bool().context("invalid FLAC conversion policy")?,
-    };
+    let plan_options = super::PlanOptions::from_saved_plan(&saved)?;
     engine.emit(Event::ReadingSavedSnapshot)?;
     let saved_snapshot = snapshot::open(snapshot_path)?;
     let identity = Identity::for_saved_device(
@@ -537,7 +538,7 @@ pub(crate) fn load(
         action,
         &source,
         &selection,
-        convert_flac,
+        &plan_options,
         &saved_snapshot,
         journal.as_ref().map(|journal| JournalEvidence {
             journal,
@@ -555,7 +556,7 @@ pub(crate) fn load(
         action,
         source,
         selection,
-        convert_flac,
+        plan_options,
         plan_sha256: sha2::Sha256::digest(&bytes).into(),
         pinned,
     })
@@ -580,7 +581,7 @@ pub(crate) fn build(
     action: Action,
     root: &Path,
     options: &SelectionOptions,
-    convert_flac: bool,
+    plan_options: &super::PlanOptions,
     saved: &snapshot::Snapshot,
     journal: Option<JournalEvidence<'_>>,
     engine: &Engine,
@@ -621,7 +622,7 @@ pub(crate) fn build(
         }
         Ok(())
     })?;
-    sources.convert_flac = convert_flac;
+    sources.apply_plan_options(plan_options);
     let candidates = candidates::generate(&sources, &saved.catalog, journal.map(|j| j.journal))?;
     engine.emit(Event::ComparingSources)?;
     let sync = additive::build_from_snapshot(
@@ -953,7 +954,8 @@ pub(crate) fn build(
     Ok(ChangePlan {
         schema: SCHEMA,
         action: action.as_str(),
-        convert_flac,
+        convert_flac: plan_options.convert_flac,
+        apple_music_artist_ids: plan_options.apple_music_artist_ids.clone(),
         source_root: root.to_string_lossy().into_owned(),
         selection,
         device_sha256: hex(&saved.identity.device_identifier_sha256),

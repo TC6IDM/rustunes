@@ -428,9 +428,17 @@ pub struct SourceCollection {
     /// The `convert-flac` setting: a FLAC not yet on the phone is sent as an
     /// ALAC converted from it. Inspection leaves it off; the request sets it.
     pub convert_flac: bool,
+    /// Album artists linked to Apple Music: the Apple Music artist ID new
+    /// songs of each send (`artist_links`). Inspection leaves it empty; the
+    /// request sets it.
+    pub apple_music_artist_ids: super::ArtistIds,
 }
 
 impl SourceCollection {
+    pub(crate) fn apply_plan_options(&mut self, options: &super::PlanOptions) {
+        self.convert_flac = options.convert_flac;
+        self.apple_music_artist_ids = options.apple_music_artist_ids.clone();
+    }
     pub fn inspected_len(&self) -> usize {
         self.tracks.len() + self.mp3_tracks.len()
     }
@@ -575,6 +583,7 @@ pub fn inspect_with_progress(
         failures,
         duplicates,
         convert_flac: false,
+        apple_music_artist_ids: Default::default(),
     })
 }
 

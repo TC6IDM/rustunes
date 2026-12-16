@@ -639,6 +639,8 @@ Artwork fields, CONFIRMED (chapter 4, section 10 has the full account):
 
 This table is the set of fields Apple's host emits. It is not a proven minimal schema for the receiver. Chapter 4 and chapter 5 describe what the phone does with each field.
 
+`store_info`, a sibling of `item` in the operation, carries the track's Apple Music identities. Apple's builder can fill it from the track's store record; its `artist_id` is field 42 of that builder (chapter 4, section 3.1). The Linux client sends `store_info: {artist_id: <integer>}` and no other key, only with the host setting `link-artists` on and only for a track whose album artist has an ID (chapter 7, section 9.6). The phone stores it as the album artist's `store_id` only when the insert creates that album artist. An album artist the phone already has keeps its `store_id`, 0 or another ID, though it gets a new revision, and a zero or missing value never clears one (OBSERVED; CONFIRMED statically for iOS 18.7.12 and 27.2, chapter 4, section 3.1, and chapter 5, section 2). So an artist already on the phone takes an ID only once all its tracks are removed and sent again.
+
 ### 9.4 update_track
 
 CONFIRMED.
@@ -654,6 +656,7 @@ Observed uses:
 - Metadata edit: `item` holds the changed fields (title, track number and so on). Several `update_track` operations, including more than one for the same track, can appear in one file. They apply in order. Apple's own title edit sends `title`, `sort_name` and the track's current `album_pid` in `item`; the extra `album_pid` changes nothing else on the phone. Field-by-field receiver rules are in [chapter 5](05-receiver-operations.md).
 - Artwork association: `{operation: update_track, pid, item: {artwork_cache_id: <u32>, artwork_checksum: <u32>}}`. Apple's delta reference session carried 399 such operations for existing tracks. A Linux artwork update sent a 290-byte file with `update_db_info` and one such `update_track` (cache ID 677, checksum 187323).
 - Statistics: an `update_track` with `item_stats` carries play and skip counts and dates.
+- Album artist `store_id`: `{operation: update_track, pid, store_info: {artist_id: <integer>}}`, with no `item` key, is taken, and the track and its album artist get new revisions, but the album artist keeps its `store_id`: no ID is stored (OBSERVED; chapter 5, section 2). The Linux client never sends it.
 
 Observation about reference sessions: Apple's staged delta sessions are noisy. The delta reference session staged one `update_db_info`, one `insert_track` and 400 `update_track` operations (399 artwork-only, one statistics-only). The reset reference session staged `update_db_info`, 399 `insert_track` and one `insert_playlist`. A client that sends only the operations it needs was accepted by the phone in every Linux session. Omitting the extra updates is therefore known to work.
 

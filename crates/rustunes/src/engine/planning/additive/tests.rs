@@ -32,6 +32,7 @@ fn artwork_proposals_disclose_exact_potential_recent_resets_but_keeps_do_not() {
         mp3: None,
         mp3_insertion: None,
         convert_flac: false,
+        apple_music_artist_id: None,
         validation_issues: Vec::new(),
         matches: Vec::new(),
         artwork: ArtworkDecision::NoSourceCoverPreserveExisting,
@@ -2996,6 +2997,7 @@ fn a_managed_match_without_a_proven_cover_has_its_cover_sent_again() {
             mp3: None,
             mp3_insertion: None,
             convert_flac: false,
+            apple_music_artist_id: None,
             validation_issues: Vec::new(),
             matches: vec![ExistingMatch {
                 track_id: "0000000000000001".into(),
@@ -3048,5 +3050,105 @@ fn a_managed_match_without_a_proven_cover_has_its_cover_sent_again() {
     assert_eq!(
         row("inserted_by_us", proven, Decision::Keep).cover_resent(false),
         None
+    );
+}
+
+/// An Apple Music artist ID.
+fn linked(id: u64) -> artist_links::AppleMusicArtistId {
+    artist_links::AppleMusicArtistId::new(id).unwrap()
+}
+
+#[test]
+fn linked_album_artists_give_new_m4a_songs_their_apple_music_id() {
+    use crate::engine::planning::artist_links;
+    // An ALAC addition: no key at all while linking is off.
+    let mut source = sources();
+    let catalog = music_protocol::test_support::catalogue::collection_catalog(13);
+    let other = different(fingerprint::read(&fixture()).unwrap());
+    let index = load(&catalog, &receipt(&catalog, &other, false)).unwrap();
+    let proposed = candidates(&source);
+    let off = build(&source, &catalog, &index, &identity(), None, &proposed).unwrap();
+    let saved = serde_json::to_value(&off).unwrap();
+    assert!(saved.get("apple_music_artist_ids").is_none());
+    assert!(saved["sources"][0].get("apple_music_artist_id").is_none());
+    let artist = artist_links::alac_linkable(
+        &source.tracks[0].metadata,
+        source.tracks[0].fingerprint.file_bytes,
+    )
+    .unwrap()
+    .album_artist;
+    source.apple_music_artist_ids = BTreeMap::from([(artist.clone(), linked(42))]);
+    let on = build(&source, &catalog, &index, &identity(), None, &proposed).unwrap();
+    assert!(matches!(on.sources[0].decision, Decision::Add { .. }));
+    assert_eq!(on.sources[0].apple_music_artist_id, Some(linked(42)));
+    let saved = serde_json::to_value(&on).unwrap();
+    assert_eq!(saved["apple_music_artist_ids"], json!({ artist: "42" }));
+    assert_eq!(saved["sources"][0]["apple_music_artist_id"], json!("42"));
+    // Another album artist's ID is not this song's.
+    source.apple_music_artist_ids = BTreeMap::from([("Someone Else".to_owned(), linked(42))]);
+    let plan = build(&source, &catalog, &index, &identity(), None, &proposed).unwrap();
+    assert_eq!(plan.sources[0].apple_music_artist_id, None);
+
+    // A new FLAC takes part only when it goes as ALAC.
+    let f = ConvertedFlac::new();
+    let empty = Journal::create(&f.temp.0.join("empty-journal"), &f.scope).unwrap();
+    let fresh = tagged_flac(&[("TITLE", "Fresh Title"), FLAC_TAGS[1], FLAC_TAGS[2]]);
+    for (convert, extension, expected) in [(true, "m4a", Some(linked(7))), (false, "flac", None)] {
+        let mut sources = f.sources(&fresh, convert);
+        sources.apple_music_artist_ids =
+            BTreeMap::from([("Synthetic Artist".to_owned(), linked(7))]);
+        let candidate = BTreeMap::from([(
+            "song.flac".to_owned(),
+            Candidate {
+                ids: CandidateIds {
+                    track: 1001,
+                    album: Some(1002),
+                    artist: Some(1003),
+                },
+                path: format!("iTunes_Control/Music/F39/ABCD.{extension}"),
+            },
+        )]);
+        let plan = build(
+            &sources,
+            &f.catalog,
+            &f.index,
+            &f.identity,
+            Some(JournalEvidence {
+                journal: &empty,
+                identity: &f.scope,
+            }),
+            &candidate,
+        )
+        .unwrap();
+        assert!(matches!(plan.sources[0].decision, Decision::Add { .. }));
+        assert_eq!(
+            plan.sources[0].apple_music_artist_id, expected,
+            "{extension}"
+        );
+    }
+}
+
+#[test]
+fn a_saved_plan_keeps_its_artist_ids_so_apply_needs_no_lookup() {
+    let mut f = DisclosureFixture::new(0, 0, false);
+    f.source.apple_music_artist_ids = BTreeMap::from([("Some Artist".to_owned(), linked(9))]);
+    let plan = f.plan();
+    let path = f.temp.0.join("plan.json");
+    let bytes = serde_json::to_vec_pretty(&plan).unwrap();
+    assert_eq!(
+        serde_json::to_value(&plan).unwrap()["apple_music_artist_ids"],
+        json!({"Some Artist": "9"})
+    );
+    fs::write(&path, &bytes).unwrap();
+    let rebuilt = crate::engine::planning::saved_plan::load_read_only(
+        &path,
+        &f.temp.0.join("snapshot"),
+        &f.temp.0.join("absent-journal"),
+    )
+    .unwrap();
+    assert_eq!(serde_json::to_vec_pretty(&rebuilt.plan).unwrap(), bytes);
+    assert_eq!(
+        rebuilt.sources.apple_music_artist_ids,
+        f.source.apple_music_artist_ids
     );
 }

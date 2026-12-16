@@ -8,6 +8,7 @@ pub(super) async fn run(
     request: engine::ReplaceRequest<'_>,
     yes: bool,
     engine: &engine::Engine,
+    links: Option<&super::artist_lookup::Linked>,
 ) -> Result<bool> {
     let dry_run = request.dry_run;
     let outcome = engine
@@ -19,6 +20,14 @@ pub(super) async fn run(
             confirm(&preview, yes)
         })
         .await?;
+    finish(outcome, dry_run, links)
+}
+
+fn finish(
+    outcome: ReplaceOutcome,
+    dry_run: bool,
+    links: Option<&super::artist_lookup::Linked>,
+) -> Result<bool> {
     let line = match &outcome {
         ReplaceOutcome::Nothing => "No managed track has changed audio; nothing to replace.".into(),
         ReplaceOutcome::Preview => "Dry run; nothing was sent.".into(),
@@ -55,6 +64,12 @@ pub(super) async fn run(
         super::machine::report("replacement", &report)?;
     } else {
         println!("{line}");
+    }
+    if !dry_run
+        && matches!(outcome, ReplaceOutcome::Completed { .. })
+        && let Some(links) = links
+    {
+        super::artist_lookup::write_tags(links)?;
     }
     Ok(!matches!(outcome, ReplaceOutcome::Cancelled))
 }
@@ -137,4 +152,71 @@ fn confirm(preview: &ReplacePreview<'_>, yes: bool) -> Result<bool> {
         answer.trim().to_ascii_lowercase().as_str(),
         "y" | "yes"
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::planning::{
+        artist_links::{self, AppleMusicArtistId, FoundBy, Outcome, Resolution},
+        source_collection,
+    };
+
+    #[test]
+    fn cancelled_preview_and_nothing_replacements_do_not_write_artist_id_tags() {
+        let directory =
+            std::env::temp_dir().join(format!("rustunes-replace-tags-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir_all(&directory).unwrap();
+        let m4a = directory.join("song.m4a");
+        std::fs::copy(
+            crate::test_fixtures::workspace_root().join("tests/fixtures/tone-alac.m4a"),
+            &m4a,
+        )
+        .unwrap();
+        let selection = source_collection::select(&directory, &Default::default()).unwrap();
+        let sources = source_collection::inspect(&selection).unwrap();
+        let artists = artist_links::songs(&sources, false);
+        let artist_name = artists[0].album_artist.clone();
+        let artist_id = AppleMusicArtistId::new(77).unwrap();
+        let mut resolution = Resolution::default();
+        resolution.artists.insert(
+            artist_name.clone(),
+            Outcome::Linked {
+                apple_music_artist_id: artist_id,
+                from: FoundBy::AppleMusic,
+            },
+        );
+        resolution.found_by_lookup.insert(artist_name);
+        let links = super::super::artist_lookup::Linked {
+            artists,
+            resolution,
+        };
+
+        assert!(!finish(ReplaceOutcome::Cancelled, false, Some(&links)).unwrap());
+        assert_eq!(music_protocol::media::artist_id::read(&m4a).unwrap(), None);
+        assert!(finish(ReplaceOutcome::Preview, true, Some(&links)).unwrap());
+        assert_eq!(music_protocol::media::artist_id::read(&m4a).unwrap(), None);
+        assert!(finish(ReplaceOutcome::Nothing, false, Some(&links)).unwrap());
+        assert_eq!(music_protocol::media::artist_id::read(&m4a).unwrap(), None);
+
+        // Once a replacement actually completes, the tag is written.
+        assert!(
+            finish(
+                ReplaceOutcome::Completed {
+                    coordination: 1,
+                    removed: 1,
+                    tracks: 1,
+                },
+                false,
+                Some(&links),
+            )
+            .unwrap()
+        );
+        assert_eq!(
+            music_protocol::media::artist_id::read(&m4a).unwrap(),
+            Some(artist_id)
+        );
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
 }

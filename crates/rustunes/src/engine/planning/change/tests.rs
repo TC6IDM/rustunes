@@ -84,6 +84,7 @@ fn row(path: &str, decision: Decision) -> additive::SourceDecision {
         mp3: None,
         mp3_insertion: None,
         convert_flac: false,
+        apple_music_artist_id: None,
         validation_issues: Vec::new(),
         matches: Vec::new(),
         artwork: ArtworkDecision::NoSourceCoverPreserveExisting,
@@ -126,6 +127,7 @@ pub(crate) fn sync(rows: Vec<additive::SourceDecision>) -> additive::Plan {
         mode: "additive_dry_run",
         preserve_existing_tracks: false,
         convert_flac: false,
+        apple_music_artist_ids: Default::default(),
         source_root: "/music".into(),
         selection: additive::SelectionScope {
             base_directory: "/music".into(),
@@ -316,6 +318,7 @@ fn a_saved_plan_pins_its_removals_replacements_additions_and_updates() {
         schema: SCHEMA,
         action: Action::ReplaceChanged.as_str(),
         convert_flac: false,
+        apple_music_artist_ids: Default::default(),
         source_root: "/music".into(),
         selection: Scope {
             recursive: true,

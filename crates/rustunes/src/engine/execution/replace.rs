@@ -86,8 +86,7 @@ pub struct Request<'a> {
     pub batch_size: usize,
     /// Show the proposal and stop; nothing changes.
     pub dry_run: bool,
-    /// The `convert-flac` setting: the adding sync sends each FLAC as an ALAC.
-    pub convert_flac: bool,
+    pub plan_options: &'a crate::engine::planning::PlanOptions,
     /// A saved plan's actions (`apply`): the tracks this run removes, and the
     /// sources its adding sync adds, must be exactly the plan's.
     pub pinned: Option<&'a crate::engine::ChangePins>,
@@ -203,7 +202,7 @@ pub(crate) async fn run(
     let source = std::fs::canonicalize(r.source).context("opening the source directory")?;
     let selected = crate::engine::planning::source_collection::select(&source, r.selection)?;
     if r.kind == Kind::Library {
-        insertable(engine, &selected, r.convert_flac)?;
+        insertable(engine, &selected, r.plan_options.convert_flac)?;
     }
     let run = layout::new_run(r.state)?;
     engine.emit(Event::RunEvidence(&run))?;
@@ -293,7 +292,7 @@ pub(crate) async fn run(
                     &run,
                     &journal_path,
                     r.selection,
-                    r.convert_flac,
+                    r.plan_options.convert_flac,
                 )
                 .await?;
                 if let Some(pinned) = r.pinned {
@@ -430,7 +429,7 @@ pub(crate) async fn run(
             seconds: r.seconds,
             add_only: true,
             batch_size: r.batch_size,
-            convert_flac: r.convert_flac,
+            plan_options: r.plan_options,
             pinned: r.pinned,
             library: None,
             removals: &[],
@@ -477,7 +476,7 @@ pub(crate) async fn run(
             plan.clone(),
         );
         let selection = selection.clone();
-        let convert_flac = r.convert_flac;
+        let plan_options = r.plan_options.clone();
         tokio::task::spawn_blocking(move || {
             engine.plan(PlanRequest {
                 source: &source,
@@ -486,7 +485,7 @@ pub(crate) async fn run(
                 output: Some(&plan),
                 selection: &selection,
                 add_only: true,
-                convert_flac,
+                plan_options: &plan_options,
             })
         })
         .await
@@ -828,6 +827,11 @@ async fn changed_audio(
         run.join("plan.json"),
     );
     let selection = selection.clone();
+    let plan_options = crate::engine::planning::PlanOptions {
+        convert_flac,
+        // Only finds changed audio; nothing it plans is sent.
+        apple_music_artist_ids: Default::default(),
+    };
     let report = tokio::task::spawn_blocking(move || {
         engine.plan(PlanRequest {
             source: &source,
@@ -836,7 +840,7 @@ async fn changed_audio(
             output: Some(&plan),
             selection: &selection,
             add_only: false,
-            convert_flac,
+            plan_options: &plan_options,
         })
     })
     .await

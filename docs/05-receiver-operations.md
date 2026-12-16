@@ -478,6 +478,16 @@ The 41 sessions support the following rules for a sender. Read `representative_i
 
 A multi-session way to move a non-representative track is proposed but not tested (INFERRED): for a group with representative A and target B, session 1 moves A to the new name, session 2 moves B (now the representative) to it and A back to the old name. The old group keeps its key, so A rejoins it. This is OPEN.
 
+### An album artist's Apple Music artist ID
+
+An `update_track` can carry `store_info: {artist_id: <integer>}` beside or instead of `item`. Sent alone, with no `item` key, it is taken: the track gets a new item revision and its album artist a new album-artist revision, but the album artist's `store_id` keeps its value, so no ID is stored (OBSERVED). The static reading of 24B119 below shows the importer taking the ID up; the album-artist write that follows keeps the `store_id` of a row that already exists when a sync sends it, and the same holds for an insert (chapter 02, section 9.3). So no operation a host sends changes the `store_id` of an album artist the phone already holds. rustunes never sends a store-only update.
+
+- **It is processed.** The empty-update test ("Ignoring empty track update.") holds only for a dictionary of `operation` and `pid` alone, so `{operation, pid, store_info}` is imported (`-[ML3ITunesSyncImportOperation _processUpdateTrackOperation:withImportSession:]`, `0x1d1b95d6c`). Every update runs the album-artist step first. CONFIRMED statically.
+- **The track's own album artist takes it, in memory.** For an update of a track the phone holds, `ML3ImportSession::_addAlbumArtist` (`0x1d1b51b18`) pins the album artist to the track's current `album_artist_pid` before any name or ID is compared (the tests at `0x1d1b52084` and `0x1d1b52164`), then fills every value the operation does not carry (name, sort name, sync ID, cloud ID, liked state) from that row. Only the `store_id` can then differ: a nonzero integer that differs from the row's is put on the import item ("Setting albumArtistStoreID=%lld (oldValue = %lld)"). A string, 0 or the row's own value changes nothing. CONFIRMED statically.
+- **What is written.** The album artists are flushed with one `INSERT OR REPLACE` whose columns are each guarded by a per-source rule. For a sync, `store_id` is written only for a row that does not exist yet (or whose `cloud_universal_library_id` is 0, which a row's default `''` never is), so an existing row gets its own `store_id` back. The statement still succeeds, so the row gets a new album-artist revision (class 7, `_updateEntityRevisionTable`, `0x1d1b60eb4`), with no dynamic revision. The track gets a new item revision, as for every update (`updateTrack`, `0x1d1b5b008`). No artist table is written through the track, so `item_artist.store_id`, the album, the genre, the composer and the item's own cells stay as they were. CONFIRMED statically, and as OBSERVED above.
+
+Adding `artist_pid` with the row's sync ID, or the album artist's name and sort name, buys nothing and adds the rules above: a wrong `artist_pid` re-keys the row, and a name that differs by a byte renames it.
+
 ---
 
 ## 3. Delete (`delete_track`)

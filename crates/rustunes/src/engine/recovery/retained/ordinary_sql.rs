@@ -113,11 +113,13 @@ struct Observed {
 /// into a database of the shape `rows` models (`full_model_shape`: the
 /// migrated 64-column `item_state` and iOS 27's `album`; no insert into the
 /// built-new shape has been modelled, and iOS 26's `album` lacks columns
-/// `rows` builds). Recovery proves any other by the catalogue verifier, as
+/// `rows` builds), sending no Apple Music artist ID (the model's new album
+/// artist has none). Recovery proves any other by the catalogue verifier, as
 /// the insertion itself was checked.
 pub(super) fn covers(p: &PreparedAttempt, source: &Metadata, before: &Catalog) -> Result<bool> {
     let scalar = source.projected()?;
     Ok(before.full_model_shape()
+        && music_protocol::protocol::alac::sent_apple_music_artist_id(&p.operation)?.is_none()
         && p.kind == AttemptKind::Insert
         && p.content.artwork.is_none()
         && p.new_album_pid.is_some()
@@ -168,8 +170,16 @@ impl Wire {
             .and_then(plist::Value::as_date)
             .context("ordinary operation time missing")?
             .into();
+        let apple_music_artist_id =
+            music_protocol::protocol::alac::sent_apple_music_artist_id(&p.operation)?;
         ensure!(
-            insert::prepare_live(source, &planned, before, timestamp)? == p.operation,
+            insert::prepare_live_linked(
+                source,
+                &planned,
+                before,
+                timestamp,
+                apple_music_artist_id
+            )? == p.operation,
             "ordinary operation does not reconstruct from source/before"
         );
         let ticks = i64::try_from(source.timing.pcm_samples_per_channel())?;

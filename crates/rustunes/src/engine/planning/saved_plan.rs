@@ -162,10 +162,7 @@ fn load_with_access(
             "duplicate addition source"
         );
     }
-    sources.convert_flac = match saved.get("convert_flac") {
-        None => false,
-        Some(value) => value.as_bool().context("invalid FLAC conversion policy")?,
-    };
+    sources.apply_plan_options(&super::PlanOptions::from_saved_plan(&saved)?);
     let preserve_existing = match saved.get("preserve_existing_tracks") {
         None => false,
         Some(value) => value

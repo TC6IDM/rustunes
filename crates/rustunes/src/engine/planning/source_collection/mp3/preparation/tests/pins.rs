@@ -389,18 +389,18 @@ fn issues(fixture: &Fixture) -> Result<String> {
 fn operation(fixture: &Fixture) -> Result<Vec<u8>> {
     fixture
         .prepared()
-        .operation_with_metadata(envelope(), ids(), &collection_catalog(13))
+        .operation_with_metadata(envelope(), ids(), &collection_catalog(13), None)
 }
 fn operation_joined(fixture: &Fixture) -> Result<Vec<u8>> {
     fixture
         .prepared()
-        .operation_with_metadata(envelope(), joined_ids(), &joined_catalog())
+        .operation_with_metadata(envelope(), joined_ids(), &joined_catalog(), None)
 }
 fn operation_unsorted_composer(fixture: &Fixture) -> Result<Vec<u8>> {
     let catalog = modified_collection_catalog(13, "UPDATE composer SET sort_composer=NULL;");
     fixture
         .prepared()
-        .operation_with_metadata(envelope(), ids(), &catalog)
+        .operation_with_metadata(envelope(), ids(), &catalog, None)
 }
 fn fields(fixture: &Fixture) -> Result<String> {
     let prepared = fixture.prepared();

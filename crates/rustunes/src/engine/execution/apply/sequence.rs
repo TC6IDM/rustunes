@@ -91,6 +91,7 @@ mod tests {
             mp3: None,
             mp3_insertion: None,
             convert_flac: false,
+            apple_music_artist_id: None,
             validation_issues: vec![],
             matches: vec![],
             artwork: ArtworkDecision::NoSourceCoverPreserveExisting,

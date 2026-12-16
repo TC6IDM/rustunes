@@ -15,24 +15,37 @@ use anyhow::{Context, Result, ensure};
 use plist::Value;
 
 use crate::engine::planning::source_collection::mp3::preparation::PreparedSource;
-use music_protocol::media::metadata::Metadata;
+use music_protocol::media::{artist_id::AppleMusicArtistId, metadata::Metadata};
 
 /// The insert policy: reuse the exact existing composer label AND its independent
 /// stored sort label, and send the presentation (sort names and comment) of
 /// `music_protocol::catalogue::presentation`. This changes only wire metadata;
 /// source files and embedded tags stay intact.
+#[cfg(test)]
 pub fn prepare_live(
     source: &Metadata,
     plan: &crate::engine::planning::collections::PlannedTrack,
     catalog: &music_protocol::catalogue::sqlite::Catalog,
     imported_at: SystemTime,
 ) -> Result<Vec<u8>> {
+    prepare_live_linked(source, plan, catalog, imported_at, None)
+}
+
+/// Prepare a single ALAC insert operation, sending `apple_music_artist_id` as
+/// the album artist's Apple Music artist ID (`link-artists`).
+pub fn prepare_live_linked(
+    source: &Metadata,
+    plan: &crate::engine::planning::collections::PlannedTrack,
+    catalog: &music_protocol::catalogue::sqlite::Catalog,
+    imported_at: SystemTime,
+    apple_music_artist_id: Option<AppleMusicArtistId>,
+) -> Result<Vec<u8>> {
     plan.check(source, catalog)?;
     ensure!(
         plan.pending_collection_ids().is_empty(),
         "single insert depends on earlier planned collections"
     );
-    prepare_planned(source, plan, catalog, imported_at)
+    prepare_planned(source, plan, catalog, imported_at, apple_music_artist_id)
 }
 
 /// The same operation for one member of an insert batch. Collections an
@@ -44,13 +57,14 @@ pub(crate) fn prepare_batch_member(
     catalog: &music_protocol::catalogue::sqlite::Catalog,
     imported_at: SystemTime,
     earlier: &BTreeSet<u64>,
+    apple_music_artist_id: Option<AppleMusicArtistId>,
 ) -> Result<Vec<u8>> {
     plan.check(source, catalog)?;
     ensure!(
         plan.pending_collection_ids().is_subset(earlier),
         "batch member depends on collections planned outside its batch"
     );
-    prepare_planned(source, plan, catalog, imported_at)
+    prepare_planned(source, plan, catalog, imported_at, apple_music_artist_id)
 }
 
 /// The insert of one MP3 member of an insert batch, under the same collection
@@ -62,6 +76,7 @@ pub(crate) fn prepare_batch_mpeg_member(
     catalog: &music_protocol::catalogue::sqlite::Catalog,
     imported_at: SystemTime,
     earlier: &BTreeSet<u64>,
+    apple_music_artist_id: Option<AppleMusicArtistId>,
 ) -> Result<Vec<u8>> {
     use music_protocol::protocol::mpeg::{Envelope, Ids};
     source.ensure_batch_insertion_allowed()?;
@@ -83,6 +98,7 @@ pub(crate) fn prepare_batch_mpeg_member(
             artist: plan.artist_pid(),
         },
         catalog,
+        apple_music_artist_id,
     )
 }
 
@@ -91,6 +107,7 @@ fn prepare_planned(
     plan: &crate::engine::planning::collections::PlannedTrack,
     catalog: &music_protocol::catalogue::sqlite::Catalog,
     imported_at: SystemTime,
+    apple_music_artist_id: Option<AppleMusicArtistId>,
 ) -> Result<Vec<u8>> {
     let scalar = source.projected()?;
     let existing = scalar
@@ -125,6 +142,7 @@ fn prepare_planned(
             track: plan.track_pid(),
             album: plan.album_pid(),
             artist: plan.artist_pid(),
+            apple_music_artist_id,
         },
         Catalog {
             database_pid: catalog.database_pid(),
@@ -142,6 +160,7 @@ pub struct NewTrackIds {
     track: u64,
     album: u64,
     artist: u64,
+    apple_music_artist_id: Option<AppleMusicArtistId>,
 }
 
 use music_protocol::protocol::alac::Catalog;
@@ -160,6 +179,7 @@ fn prepare_operation_with_composer(
             track: ids.track,
             album: ids.album,
             artist: ids.artist,
+            apple_music_artist_id: ids.apple_music_artist_id,
         },
         catalog,
         imported_at,
@@ -318,6 +338,7 @@ mod tests {
             track: u64::MAX,
             album: 2000,
             artist: 3000,
+            apple_music_artist_id: None,
         };
         let bytes = prepare_operation(&source, &ids, catalog(10), SystemTime::UNIX_EPOCH).unwrap();
         assert!(bytes.starts_with(b"bplist00"));
@@ -350,11 +371,57 @@ mod tests {
     }
 
     #[test]
+    fn an_apple_music_artist_id_goes_in_store_info_and_nothing_else_changes() {
+        let source = source();
+        let ids = |apple_music_artist_id| NewTrackIds {
+            track: 1000,
+            album: 2000,
+            artist: 3000,
+            apple_music_artist_id,
+        };
+        let plain =
+            prepare_operation(&source, &ids(None), catalog(10), SystemTime::UNIX_EPOCH).unwrap();
+        let artist_id = AppleMusicArtistId::new(2_400_000_000).unwrap();
+        let linked = prepare_operation(
+            &source,
+            &ids(Some(artist_id)),
+            catalog(10),
+            SystemTime::UNIX_EPOCH,
+        )
+        .unwrap();
+        let operation = |bytes: &[u8]| {
+            let root: Value = plist::from_bytes(bytes).unwrap();
+            root.as_dictionary().unwrap()["operations"]
+                .as_array()
+                .unwrap()[1]
+                .as_dictionary()
+                .unwrap()
+                .clone()
+        };
+        let (mut with, without) = (operation(&linked), operation(&plain));
+        let store = with.remove("store_info").unwrap();
+        let store = store.as_dictionary().unwrap();
+        assert_eq!(store.len(), 1);
+        assert_eq!(store["artist_id"].as_signed_integer(), Some(2_400_000_000));
+        assert_eq!(with, without);
+        assert!(!without.contains_key("store_info"));
+        assert_eq!(
+            music_protocol::protocol::alac::sent_apple_music_artist_id(&linked).unwrap(),
+            Some(artist_id)
+        );
+        assert_eq!(
+            music_protocol::protocol::alac::sent_apple_music_artist_id(&plain).unwrap(),
+            None
+        );
+    }
+
+    #[test]
     fn rejects_revision_overflow_before_serialization() {
         let ids = NewTrackIds {
             track: 2001,
             album: 3000,
             artist: 4000,
+            apple_music_artist_id: None,
         };
         assert!(
             prepare_operation(&source(), &ids, catalog(u32::MAX), SystemTime::UNIX_EPOCH).is_err()
@@ -367,6 +434,7 @@ mod tests {
             track: 2000,
             album: 3000,
             artist: 4000,
+            apple_music_artist_id: None,
         };
         let mut source = source();
         source.artist.push("Second artist".into());
@@ -410,6 +478,7 @@ mod tests {
             track: 2000,
             album: 3000,
             artist: 4000,
+            apple_music_artist_id: None,
         };
         let mut source = source();
         source.album_artist = vec!["CLI Compilation Σύνολο".into()];

@@ -56,7 +56,7 @@ pub use planning::metadata_intent::{
     MetadataIntent, MetadataPlan, MetadataPlanRequest, MetadataPlanResult, MetadataRequestDocument,
     MetadataWireCandidate,
 };
-pub use planning::{PlanRequest, PlanResult};
+pub use planning::{ArtistIds, PlanOptions, PlanRequest, PlanResult};
 pub use verification::VerificationRequest;
 
 /// Explicit execution dependencies. `None` retains each operation's existing
@@ -76,6 +76,15 @@ pub(crate) fn observe(event: Event<'_>) -> Result<()> {
     CURRENT_OBSERVER
         .try_with(|observer| observer(event))
         .unwrap_or(Ok(()))
+}
+
+/// Run synchronous work with `observer` installed as the event sink, without
+/// configuring a phone or engine.
+pub(crate) fn with_observer<T>(
+    observer: impl for<'a> Fn(Event<'a>) -> Result<()> + Send + Sync + 'static,
+    work: impl FnOnce() -> T,
+) -> T {
+    CURRENT_OBSERVER.sync_scope(Arc::new(observer), work)
 }
 
 /// Report a warning the run goes on past to the observer; where none is

@@ -76,11 +76,12 @@ impl FrozenIntent {
                 && selected.pending_collection_ids() == self.selected.pending_collection_ids(),
             "refresh changed original allocated identities or collection decisions"
         );
-        let rebuilt = crate::engine::execution::insert::prepare_live(
+        let rebuilt = crate::engine::execution::insert::prepare_live_linked(
             &source.metadata,
             &selected,
             catalog,
             self.timestamp,
+            music_protocol::protocol::alac::sent_apple_music_artist_id(&self.operation)?,
         )?;
         ensure!(
             rebuilt == self.operation,

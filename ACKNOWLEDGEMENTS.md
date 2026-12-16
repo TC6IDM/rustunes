@@ -46,6 +46,7 @@ Direct Rust dependencies of the workspace (`Cargo.toml` and `crates/*/Cargo.toml
 | tokio | 1.53.2 | MIT |
 | tracing | 0.1.44 | MIT |
 | tracing-subscriber | 0.3.23 | MIT |
+| ureq | 3.5.2 | MIT OR Apache-2.0 |
 
 Notes:
 
@@ -56,6 +57,7 @@ Notes:
 - `symphonia-core` and `symphonia-bundle-mp3` decode the last frames of an MP3 for Apple's gapless rule (chapter 06, section 13). They are MPL-2.0, a file-level copyleft licence; they are used unmodified as dependencies.
 - `lofty` is a normal dependency: it writes the tags of an ALAC converted from FLAC (chapter 07, section 9.5).
 - `tracing` and `tracing-subscriber` write the log each run keeps (`idevice` already logs through `tracing`). `tracing-subscriber` is built with its `fmt` feature only.
+- `ureq` makes the Apple Music lookups of `config link-artists` (chapter 07, section 9.6), over HTTPS only. It is built without default features and with `rustls`, which uses the `rustls` and `ring` already in the build and the root certificates of `webpki-roots` 1.0.12. `webpki-roots` is licensed `CDLA-Permissive-2.0` in its manifest: the certificates are Mozilla's root store, under a permissive data licence. The other crates `ureq` adds (`ureq-proto`, `http`, `httparse`, `percent-encoding`, `utf8-zero`) are `MIT OR Apache-2.0`.
 - The test-only features (`clap` and `tokio` test utilities) use crates listed above.
 
 ## 3. Tools used

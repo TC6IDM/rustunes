@@ -339,7 +339,10 @@ where
                 let mut planner=Planner::new(&retained.before,&BTreeSet::new());
                 let planned=planner.plan(&source,CandidateIds {track:attempt.prepared.content.track_pid,album:Some(album),artist:Some(artist)})?;
                 ensure!(planned.album_pid()==album&&planned.artist_pid()==artist,"retained insertion grouping differs");
-                let rebuilt=insert::prepare_live(&source,&planned,&retained.before,operation_time(&attempt.prepared.operation)?)?;
+                // The album artist's Apple Music ID is not in the file; it is
+                // taken from the operation sent, which must rebuild whole.
+                let apple_music_artist_id=music_protocol::protocol::alac::sent_apple_music_artist_id(&attempt.prepared.operation)?;
+                let rebuilt=insert::prepare_live_linked(&source,&planned,&retained.before,operation_time(&attempt.prepared.operation)?,apple_music_artist_id)?;
                 ensure!(rebuilt==attempt.prepared.operation,"insertion does not rebuild from exact permanent source and before catalog");
                 let expected=ExpectedInsert {track_id:attempt.prepared.content.track_pid,album_id:album,artist_id:artist,path:&attempt.prepared.content.path,file_bytes:audio_bytes,metadata:(&source).into(),presented:true};
                 // The full SQL model covers an ordinary insertion's usual

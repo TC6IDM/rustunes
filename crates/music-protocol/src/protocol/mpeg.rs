@@ -83,6 +83,9 @@ pub struct MetadataFields<'a> {
     pub sort_album_artist: Option<&'a str>,
     /// Sent as `comment`; line breaks and tabs may appear in it.
     pub comment: Option<&'a str>,
+    /// The album artist's Apple Music artist ID, sent as
+    /// `store_info.artist_id` beside `item` (`alac::store_info`).
+    pub apple_music_artist_id: Option<crate::media::artist_id::AppleMusicArtistId>,
 }
 
 /// What `avformat_info` and `location` say of the audio beyond its rate,
@@ -332,7 +335,7 @@ pub fn serialize_format(
             item_fields.insert(name.into(), u64::from(value).into());
         }
     }
-    let own = dict([
+    let mut own = dict([
         ("operation", "insert_track".into()),
         ("pid", (ids.track as i64).into()),
         ("item", item),
@@ -349,6 +352,9 @@ pub fn serialize_format(
             ]),
         ),
     ]);
+    if let (Some(id), Value::Dictionary(own)) = (metadata.apple_music_artist_id, &mut own) {
+        own.insert("store_info".into(), crate::protocol::alac::store_info(id));
+    }
     let db = dict([
         ("operation", "update_db_info".into()),
         ("pid", (envelope.database_pid as i64).into()),
@@ -385,6 +391,7 @@ pub fn serialize_source(
     timing: &CodedTimingProposal,
     presentation: &Presentation<'_>,
     existing_composer: Option<(&str, &str)>,
+    apple_music_artist_id: Option<crate::media::artist_id::AppleMusicArtistId>,
 ) -> Result<Vec<u8>> {
     let composer = match (existing_composer, metadata.composer.as_deref()) {
         (Some(pair), _) => Some(pair),
@@ -430,6 +437,7 @@ pub fn serialize_source(
             disc_total: metadata.disc_total,
             sort_album_artist: presentation.sort_album_artist,
             comment: presentation.comment,
+            apple_music_artist_id,
         },
         AvFormat {
             format: timing.format,

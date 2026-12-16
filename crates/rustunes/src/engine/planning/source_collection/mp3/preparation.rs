@@ -311,6 +311,7 @@ impl PreparedSource {
         envelope: music_protocol::protocol::mpeg::Envelope,
         ids: music_protocol::protocol::mpeg::Ids,
         catalog: &music_protocol::catalogue::sqlite::Catalog,
+        apple_music_artist_id: Option<music_protocol::media::artist_id::AppleMusicArtistId>,
     ) -> Result<Vec<u8>> {
         let (metadata, timing) = self.coded_insert_fields()?;
         let tags = self.expected()?.projected()?;
@@ -339,6 +340,7 @@ impl PreparedSource {
             timing,
             &presentation,
             existing_composer,
+            apple_music_artist_id,
         )
     }
 }

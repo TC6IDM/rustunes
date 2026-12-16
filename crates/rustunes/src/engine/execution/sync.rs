@@ -41,9 +41,7 @@ pub struct Options<'a> {
     /// is one. At 1 each track has a session of its own, and an MP3 only a
     /// batch can send goes in an insert batch of its own.
     pub batch_size: usize,
-    /// The `convert-flac` setting: send each new FLAC as an ALAC converted
-    /// from it.
-    pub convert_flac: bool,
+    pub plan_options: &'a crate::engine::planning::PlanOptions,
     /// A saved plan's additions and updates (`apply`): this run's plan must
     /// name exactly these before anything is sent. The fresh syncs a run
     /// continues with are not pinned.
@@ -292,13 +290,13 @@ pub(crate) async fn run_with(
         }
     }
     let plan = run.join("plan.json");
-    let plan_options = options.selection.clone();
+    let selection = options.selection.clone();
     let source = options.source.to_path_buf();
     let saved_path = snapshot_path.clone();
     let plan_path = plan.clone();
     let journal_option = journal.try_exists()?.then(|| journal.clone());
     let add_only = options.add_only;
-    let convert_flac = options.convert_flac;
+    let plan_options = options.plan_options.clone();
     let pinned = options.pinned.cloned();
     let left: Vec<String> = options
         .removals
@@ -312,9 +310,9 @@ pub(crate) async fn run_with(
             snapshot: &saved_path,
             journal: journal_option.as_deref(),
             output: Some(&plan_path),
-            selection: &plan_options,
+            selection: &selection,
             add_only,
-            convert_flac,
+            plan_options: &plan_options,
         })?;
         planning_engine.emit(Event::PlanReady(&report))?;
         let skipped = Skipped::planned(&report.plan);
@@ -794,8 +792,8 @@ async fn add_in_batches(
     crate::engine::execution::native_insert::create_trace(&audio)?;
     let converter = if members.iter().any(|m| m.convert) {
         ensure!(
-            options.convert_flac,
-            "the plan converts FLACs, but sending FLACs as ALAC is off"
+            options.plan_options.convert_flac,
+            "internal error: the plan converts FLACs while convert_flac is off"
         );
         let ffmpeg =
             crate::engine::execution::flac_to_alac::require_ffmpeg().with_context(|| {
@@ -1202,7 +1200,7 @@ mod tests {
                         seconds: 5,
                         add_only: false,
                         batch_size: 1,
-                        convert_flac: false,
+                        plan_options: &Default::default(),
                         pinned: None,
                         library: None,
                         removals: &[],
@@ -1250,6 +1248,7 @@ mod tests {
             mp3: Some(mp3),
             mp3_insertion: None,
             convert_flac: false,
+            apple_music_artist_id: None,
             validation_issues: Vec::new(),
             matches: vec![ExistingMatch {
                 track_id: "0000000000001234".into(),

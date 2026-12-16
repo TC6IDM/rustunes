@@ -56,7 +56,11 @@ from the protocol analysis to the code.
 - **Safe to interrupt:** every write is journaled first. Kill a run, pull the
   cable or lose Wi-Fi, then run the same command again.
 - **Leaves the rest alone:** it only changes tracks it sent or adopted, and it
-  never modifies your music files.
+  never modifies your music files unless you turn on
+  [artist links](#rustunes-config-link-artists-onoff---yes).
+- **Artist pictures (optional):** with `config link-artists on`, rustunes
+  finds each album artist's Apple Music artist ID and sends it with new
+  songs, so the phone's Artists tab shows that artist's own picture.
 - **USB or Wi-Fi:** the same commands work over both. Without a cable,
   rustunes looks for the phone over Wi-Fi, where it can stay locked in your
   pocket.
@@ -380,6 +384,7 @@ describes each in full. The sections below cover every command and flag.
 | Task | Commands |
 | --- | --- |
 | [Sync](#sync) | `sync`, `push`, `pull`, `init`, `config library`, `config convert-flac` |
+| [Artist pictures](#artist-pictures) | `config link-artists`, `config store-country`, `config artist-link` |
 | [Remove tracks](#removing-tracks) | `delete`, `prune`, `clear` |
 | [Edit tracks on the phone](#editing-tracks-on-the-phone) | `metadata set`, `metadata plan`, `artwork` |
 | [Look at the phone](#looking-at-the-phone) | `device list`, `device info`, `library list`, `library show`, `library stats`, `catalog` |
@@ -562,6 +567,84 @@ else if it is missing.
 
 This setting replaces the `--flac-to-alac` option of earlier versions, which
 is now refused.
+
+### Artist pictures
+
+The phone's Artists tab shows a picture for an artist only once it knows the
+artist's Apple Music artist ID. Left alone, the phone guesses the ID from the
+name, so an artist who shares a name with another may get the wrong picture,
+or none. With artist links on, rustunes finds the ID itself and sends it with
+each new song. The phone keeps the ID only for an artist that a sync adds to
+it: for an artist already on the phone, remove their songs from the phone,
+then sync them again.
+
+#### `rustunes config link-artists [on|off] [--yes]`
+
+With `on`, `sync`, `push` and `plan` give each new song its album artist's
+Apple Music artist ID. With `off`, the default, nothing is looked up and
+nothing is sent. Without a value, print the setting.
+
+- **Which songs.** Songs that go to the phone as `.m4a`: ALAC and AAC files,
+  and FLACs while [`convert-flac`](#rustunes-config-convert-flac-onoff) is
+  on. MP3s, FLACs sent as FLAC and compilations get no ID. A song without
+  an album artist counts under its own artist, as the phone files it.
+- **How the ID is found.** First an ID you set with
+  [`config artist-link`](#rustunes-config-artist-link-album-artist-idnoneauto);
+  then an `atID` tag already in the album artist's own `.m4a` songs (songs
+  bought from the iTunes Store carry one); then an ID found earlier; then a lookup on Apple
+  Music. A lookup finds the Apple Music artists with exactly the album
+  artist's name and links the one whose own songs include one of yours (same
+  title, length within 3 seconds). If none does, it searches for up to three
+  of your song titles instead. When two artists fit, rustunes links neither
+  and `plan` says so.
+- **What is sent to Apple.** The lookups use Apple's public iTunes Search
+  API. They send your album artist names, the song titles searched for and the
+  artist IDs found, from your computer to Apple, for the store country set
+  with [`config store-country`](#rustunes-config-store-country-cc). Nothing
+  else: no account and nothing about your phone.
+- **How long it takes.** Apple allows about 20 requests a minute, so the first
+  run over a large library takes a while: at least 3 seconds per album artist.
+  When it takes more than a minute, rustunes says about how long first. Each
+  answer is kept as it comes, so stopping a run loses none of them, and later
+  runs look up only new album artists; artists not found are tried again
+  after 30 days. Only one rustunes run asks Apple at a time: another that
+  needs lookups waits for it, then uses its answers. The lookups run before
+  rustunes connects to the phone.
+- **If Apple can't be reached** or refuses the requests, the songs go without
+  an ID, the sync goes on, and the next run tries again.
+- **It writes into your music files.** After a `sync` or `push`, rustunes
+  writes each ID it looked up into the album artist's own `.m4a` songs that
+  have none, as an `atID` tag, so it never has to look them up again. The
+  sound and the other tags stay exactly the same, and each file is replaced
+  only after the new one is checked. Songs by another artist on the album
+  (guests, duets), FLACs and files that already have an `atID` are left
+  alone. `plan` and `--dry-run` write nothing. This is why turning it on asks
+  first: **back up your library folder before you turn it on.** `--yes` skips
+  the question, for scripts.
+- `plan` lists each album artist and the ID it gets. A saved plan holds the
+  IDs, so `apply` looks nothing up.
+
+Turning it off stops the lookups and the tag writes. IDs already sent to the
+phone or written into files stay.
+
+#### `rustunes config store-country [CC]`
+
+The Apple Music store the lookups search, as a two-letter country code such
+as `us`, `de` or `jp`. The default is `us`. Set your own country: an artist
+who is not in that store's catalogue is not found. Without a code, print the
+setting.
+
+#### `rustunes config artist-link ["ALBUM ARTIST"] [ID|none|auto]`
+
+Set an album artist's Apple Music artist ID by hand, when the lookup found
+none, found two, or found the wrong one. The ID is the number at the end of
+the artist's page link on Apple Music. `none` never gives that artist an ID;
+`auto` goes back to the lookup and forgets what earlier lookups found for
+the artist, so the next run looks it up again (an `atID` already in their
+`.m4a` songs still comes first). Without a value, print the artist's setting;
+without an artist, list them all. Names match whatever their case and
+punctuation. An ID set by hand is sent with new songs but not written into
+files.
 
 ### Removing tracks
 
@@ -864,17 +947,19 @@ result. Prompts become records answered on stdin. The format is specified in
 
 | Path | Contents |
 | --- | --- |
-| `~/.config/rustunes/config.json` | The library folder and the `convert-flac` setting |
+| `~/.config/rustunes/config.json` | The library folder and the settings made with `rustunes config` |
 | `~/.local/state/rustunes/devices/` | One journal per phone and library: what rustunes sent and verified. For a phone `init` prepared, also its library identity and the name of its latest `init` run |
 | `~/.local/state/rustunes/runs/` | One directory per run: its plan, snapshot and receipts. Trimmed once its work is finished, and removed once no journal needs it. Each phone's latest `init` run is kept whole |
 | `~/.local/state/rustunes/*-cache/` | Fingerprints of local files and phone files already proven |
+| `~/.local/state/rustunes/artist-links.json` | The Apple Music artist IDs found for your album artists, so each is looked up once (with `link-artists` on). A copy that could not be read is kept beside it as `artist-links.json.damaged` |
+| `~/.local/state/rustunes/artist-links.lock` | Held by the run looking up artists on Apple Music, so two runs never ask at once |
 | `~/.local/state/rustunes/wifi/` | Each phone's last Wi-Fi address and its Wi-Fi MAC, to wake it while it is locked |
 | `~/.local/state/rustunes/logs/` | The logs of the last 20 runs, and in `failed/` those of the last 20 that failed |
 | `~/.local/state/rustunes/locks/` | One lock per phone, held by the run using it |
 
 `$XDG_CONFIG_HOME` and `$XDG_STATE_HOME` are honoured. `--state-dir` moves
-only `devices/` and `runs/`; the caches, `wifi/`, `logs/` and `locks/` stay in
-the default location.
+only `devices/` and `runs/`; the caches, `artist-links.json` and its lock,
+`wifi/`, `logs/` and `locks/` stay in the default location.
 
 ### Logs
 

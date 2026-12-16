@@ -1922,3 +1922,75 @@ fn a_flac_whose_audio_changed_since_its_conversion_is_proposed_for_replacement()
         assert_eq!(removal.tracks[0].reasons, ["source_present"]);
     }
 }
+#[test]
+fn an_apple_music_artist_id_written_into_a_sent_song_changes_nothing_to_send() {
+    let f = Fixture::new();
+    let path = f.root.join("native.m4a");
+    let sources = || {
+        crate::engine::planning::source_collection::inspect(
+            &crate::engine::planning::source_collection::select(&f.root, &Default::default())
+                .unwrap(),
+        )
+        .unwrap()
+    };
+    let before = plan_for(&f, &sources(), false);
+    assert!(matches!(row(&before).decision, Decision::Keep));
+    let artist_id = music_protocol::media::artist_id::AppleMusicArtistId::new(42).unwrap();
+    let tagged =
+        music_protocol::media::artist_id::insert(&fs::read(&path).unwrap(), artist_id).unwrap();
+    fs::write(&path, &tagged).unwrap();
+    assert_eq!(
+        music_protocol::media::artist_id::read(&path).unwrap(),
+        Some(artist_id)
+    );
+    let after = plan_for(&f, &sources(), false);
+    let found = row(&after);
+    assert!(
+        matches!(found.decision, Decision::Keep),
+        "{}",
+        serde_json::to_string(&found.decision).unwrap()
+    );
+    assert!(found.matches[0].encoded_audio_equal && !found.matches[0].full_container_equal);
+    assert!(found.matches[0].catalog_differences.is_empty());
+    let decisions = |plan: &Plan| {
+        plan.sources
+            .iter()
+            .map(|r| serde_json::to_value(&r.decision).unwrap())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(decisions(&after), decisions(&before));
+}
+#[test]
+fn a_song_already_on_the_phone_carries_no_apple_music_id_and_sends_nothing() {
+    // The phone keeps an album artist's ID only when an insert creates the
+    // album artist, so a kept song is never sent an ID, in a mirroring sync
+    // or a `push`.
+    let f = Fixture::new();
+    let mut sources = crate::engine::planning::source_collection::inspect(
+        &crate::engine::planning::source_collection::select(&f.root, &Default::default()).unwrap(),
+    )
+    .unwrap();
+    let artist = crate::engine::planning::artist_links::alac_linkable(
+        &sources.tracks[0].metadata,
+        sources.tracks[0].fingerprint.file_bytes,
+    )
+    .expect("the fixture's song is linkable")
+    .album_artist;
+    sources.apple_music_artist_ids = BTreeMap::from([(
+        artist,
+        crate::engine::planning::artist_links::AppleMusicArtistId::new(42).unwrap(),
+    )]);
+    for add_only in [false, true] {
+        let plan = plan_for(&f, &sources, add_only);
+        assert!(matches!(row(&plan).decision, Decision::Keep), "{add_only}");
+        assert_eq!(row(&plan).apple_music_artist_id, None, "{add_only}");
+        let saved = serde_json::to_value(&plan).unwrap();
+        assert!(saved["sources"][0].get("apple_music_artist_id").is_none());
+        assert!(
+            crate::engine::execution::metadata_batch::source_updates(&plan)
+                .unwrap()
+                .is_empty(),
+            "{add_only}"
+        );
+    }
+}

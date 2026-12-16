@@ -2,10 +2,45 @@
 //! persisted for later reconstruction; a plan never grants write authority.
 use super::{Engine, Event, SelectionOptions};
 use crate::{engine::state::journal, engine::state::snapshot};
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use music_protocol::catalogue::identity;
 use music_protocol::protocol::trace::private_write;
 use std::{fs::File, path::Path, time::Instant};
+
+/// The Apple Music artist ID each album artist's new M4A songs send.
+pub type ArtistIds =
+    std::collections::BTreeMap<String, crate::engine::planning::artist_links::AppleMusicArtistId>;
+
+/// Transfer-time settings that shape what a plan sends: FLAC-to-ALAC
+/// conversion (`config convert-flac`) and Apple Music artist links
+/// (`config link-artists`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PlanOptions {
+    /// The `convert-flac` setting: plan FLAC additions as ALACs converted
+    /// from them.
+    pub convert_flac: bool,
+    /// The `link-artists` setting's answers: the Apple Music artist ID each
+    /// album artist's new M4A songs send. Empty while it is off.
+    pub apple_music_artist_ids: ArtistIds,
+}
+
+impl PlanOptions {
+    /// Transfer-time options recorded on a saved plan or change plan.
+    pub(crate) fn from_saved_plan(saved: &serde_json::Value) -> Result<Self> {
+        let convert_flac = match saved.get("convert_flac") {
+            None => false,
+            Some(value) => value.as_bool().context("invalid FLAC conversion policy")?,
+        };
+        let apple_music_artist_ids: ArtistIds = match saved.get("apple_music_artist_ids") {
+            None => ArtistIds::new(),
+            Some(value) => serde_json::from_value(value.clone()).context("invalid artist IDs")?,
+        };
+        Ok(Self {
+            convert_flac,
+            apple_music_artist_ids,
+        })
+    }
+}
 
 pub struct PlanRequest<'a> {
     pub source: &'a Path,
@@ -14,9 +49,7 @@ pub struct PlanRequest<'a> {
     pub output: Option<&'a Path>,
     pub selection: &'a SelectionOptions,
     pub add_only: bool,
-    /// The `convert-flac` setting: plan FLAC additions as ALACs converted
-    /// from them.
-    pub convert_flac: bool,
+    pub plan_options: &'a PlanOptions,
 }
 pub struct PlanResult {
     pub add_only: bool,
@@ -64,7 +97,7 @@ pub(super) fn run(request: PlanRequest<'_>, engine: &Engine) -> Result<PlanResul
         }
         Ok(())
     })?;
-    sources.convert_flac = request.convert_flac;
+    sources.apply_plan_options(request.plan_options);
     let candidates = candidates::generate(&sources, &snapshot.catalog, journal.as_ref())?;
     engine.emit(Event::ComparingSources)?;
     let plan = additive::build_from_snapshot(
@@ -105,6 +138,7 @@ pub(super) fn run(request: PlanRequest<'_>, engine: &Engine) -> Result<PlanResul
 }
 
 pub(crate) mod additive;
+pub(crate) mod artist_links;
 pub(crate) mod candidates;
 pub(crate) mod change;
 pub(crate) mod collections;

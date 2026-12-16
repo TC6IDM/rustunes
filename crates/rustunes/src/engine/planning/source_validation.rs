@@ -440,16 +440,31 @@ fn inspect_inner(path: &Path, decode: bool, report: &mut Report) -> Result<()> {
     Ok(())
 }
 
+/// Whether an ALAC source's metadata and audio parameters fit the insertion
+/// profile (every error [`check_tags`] flags on [`metadata::Metadata`]).
+pub(crate) fn alac_metadata_supported(source: &metadata::Metadata) -> bool {
+    let mut issues = Vec::new();
+    check_alac_tags(source, &mut issues);
+    !issues.iter().any(|issue| issue.severity == Severity::Error)
+}
+
 fn check_tags(source: &metadata::Metadata, report: &mut Report) {
+    check_alac_tags(source, &mut report.issues);
+}
+
+fn check_alac_tags(source: &metadata::Metadata, issues: &mut Vec<Issue>) {
+    let mut issue = |severity: Severity, code: &'static str, message: String| {
+        issues.push(Issue::new(severity, code, message));
+    };
     if let Err(error) = source.projected() {
-        report.issue(
+        issue(
             Severity::Error,
             "metadata_projection_unsupported",
             format!("{error:#}"),
         );
     }
     if let Err(error) = source.ensure_compilation_profile() {
-        report.issue(
+        issue(
             Severity::Error,
             "compilation_grouping_unverified",
             format!(
@@ -463,7 +478,7 @@ fn check_tags(source: &metadata::Metadata, report: &mut Report) {
         source.bit_depth,
         0,
     ) {
-        report.issue(
+        issue(
             Severity::Error,
             "audio_profile_unsupported",
             format!("{error:#}"),
@@ -482,20 +497,27 @@ fn check_tags(source: &metadata::Metadata, report: &mut Report) {
         // with none is absent.
         let values: Vec<_> = metadata::tag_values(values).collect();
         if required && values.is_empty() {
-            report.issue(
+            issue(
                 Severity::Error,
                 "required_tag_absent",
                 format!("The current insertion profile requires a standard {name} tag."),
             );
         }
         if values.len() > 1 {
-            report.issue(Severity::Warning, "multiple_tag_values", format!("{name} contains {} ordered values. Inspection preserves them; the catalog projection uses the first standard data value when the atom layout is unambiguous.", values.len()));
+            issue(
+                Severity::Warning,
+                "multiple_tag_values",
+                format!(
+                    "{name} contains {} ordered values. Inspection preserves them; the catalog projection uses the first standard data value when the atom layout is unambiguous.",
+                    values.len()
+                ),
+            );
         }
         if values
             .iter()
             .any(|value| value.trim().is_empty() || value.contains('\0'))
         {
-            report.issue(
+            issue(
                 Severity::Error,
                 "invalid_tag_text",
                 format!("{name} contains blank text or NUL characters."),
@@ -511,7 +533,13 @@ fn check_tags(source: &metadata::Metadata, report: &mut Report) {
     ] {
         let count = metadata::tag_values(values).count();
         if count > 1 {
-            report.issue(Severity::Warning, "multiple_tag_values", format!("{name} contains {count} ordered values. Inspection preserves them; the catalog projection uses the first."));
+            issue(
+                Severity::Warning,
+                "multiple_tag_values",
+                format!(
+                    "{name} contains {count} ordered values. Inspection preserves them; the catalog projection uses the first."
+                ),
+            );
         }
     }
     for (name, number, total) in [
@@ -521,7 +549,7 @@ fn check_tags(source: &metadata::Metadata, report: &mut Report) {
         if let Some(total) = total
             && number.is_none_or(|number| number > total)
         {
-            report.issue(
+            issue(
                 Severity::Error,
                 "invalid_numbering",
                 format!("{name} total requires a number between one and the total."),

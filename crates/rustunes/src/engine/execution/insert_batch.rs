@@ -99,6 +99,9 @@ pub(crate) struct Member {
     /// `source` is a FLAC (`audio` its reading) that goes as the ALAC
     /// converted from it; `add_all` converts it ahead of its batch.
     pub(crate) convert: bool,
+    /// The album artist's Apple Music artist ID the insert sends
+    /// (`link-artists`), as the plan row names it.
+    pub(crate) apple_music_artist_id: Option<music_protocol::media::artist_id::AppleMusicArtistId>,
 }
 
 /// A member's source, read again from its file after planning.
@@ -297,6 +300,7 @@ pub(crate) fn members(
                     keep_album_image: false,
                     conversion: None,
                     convert: row.convert_flac,
+                    apple_music_artist_id: row.apple_music_artist_id,
                 });
             }
             // Sync sends metadata updates after the batches.
@@ -399,15 +403,21 @@ pub(crate) fn plan(
             member.relative_path
         );
         let single = match &member.audio {
-            Audio::Alac { metadata, .. } => {
-                insert::prepare_batch_member(metadata, &selected, catalog, imported_at, &created)?
-            }
+            Audio::Alac { metadata, .. } => insert::prepare_batch_member(
+                metadata,
+                &selected,
+                catalog,
+                imported_at,
+                &created,
+                member.apple_music_artist_id,
+            )?,
             Audio::Mpeg(source) => insert::prepare_batch_mpeg_member(
                 source,
                 &selected,
                 catalog,
                 imported_at,
                 &created,
+                member.apple_music_artist_id,
             )?,
         };
         let artwork = match (&member.cover, next_cache.as_mut()) {

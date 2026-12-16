@@ -99,8 +99,11 @@ phone runs. Names in examples are placeholders.
   `pull --tracks` copies phone tracks that no library file holds into the
   library, once and on request; it is a way to adopt them, not a backup taken
   before a removal.
-- **No source file is ever modified.** Inspection, validation and planning read
-  sources only. The tool does not retag, normalise or rename them.
+- **No source file is modified unless the user opts in.** Inspection,
+  validation and planning read sources only, and audio is never rewritten.
+  With `config link-artists on` (off by default; turning it on asks first),
+  `sync` and `push` add an `atID` atom to an album artist's own untagged
+  `.m4a` files via a minimal, round-trip checked edit (section 9.6).
 - **No playlist authoring.** Creating or editing playlists is outside the
   tool. It preserves ordinary playlist memberships when it can model the
   change, and removes members when it removes a track.
@@ -2067,6 +2070,124 @@ that are played on the phone daily, so the converter's output plays. Not
 tested: a 20-bit FLAC, which FFmpeg pads to 24 bits and which the PCM check
 sends only if that is exact.
 
+### 9.6 Apple Music artist links
+
+DESIGN, tried on the phone. The Artists tab shows a picture
+only for an album artist the phone has linked to an Apple Music artist ID
+(`album_artist.store_id`). The phone's own background lookup matches artists
+by name, so a name that several artists share can get another artist's
+picture. Per a static reading of iOS 18.7.12's `itunescloudd`, the lookup
+never name-matches a row that already holds an ID, and it fetches the
+picture of whatever ID the row holds (INFERRED for 27.2, whose daemon was not
+read). The one artist value a host can send is `store_info.artist_id` with an
+insert, which iOS 18.7.12 and 27.2 write to the album artist's `store_id`
+only when the insert creates that album artist: one the phone already has
+keeps its own, and an update that carries the ID stores none either
+(OBSERVED; chapter 04, section 3.1; chapter 02, section 9.3; chapter 05,
+section 2). Apple's own host sends it from its library's store record or a
+file's `atID` atom. So a host that knows the right ID can fix the picture
+of an artist new to the phone; an artist already on it takes the ID only
+once all its songs are removed and sent again (OBSERVED: a cleared phone
+that took the songs again stored every ID sent).
+
+The design:
+
+- **Setting.** The host setting `link-artists`, set with
+  `config link-artists on|off` and kept as `link_artists` (absent means off),
+  applies to `sync`, `push` and `plan`. Turning it on asks first (`confirm`
+  code `link_artists`, or `--yes`): the question says that names and titles
+  go to Apple and that `sync` and `push` write into the user's `.m4a` files,
+  and asks for a backup. With the setting off nothing in this section runs:
+  no source is read for it, nothing is sent to Apple, and every operation is
+  byte for byte the one sent without the feature (tested).
+- **Which songs.** Only songs that reach the phone as MP4: ALAC and AAC
+  `.m4a` files, and FLACs sent as ALAC (section 9.5). MP3s, FLACs sent as
+  FLAC and compilations take no part. A song without an album artist counts
+  under its own artist, as the phone files it. One ID belongs to an album
+  artist, and every new song of that album artist carries it.
+- **Where an ID comes from, first match wins.** A hand-set link
+  (`config artist-link "<album artist>" <ID|none|auto>`, kept as
+  `artist_links`, each ID a string (a JSON number is also accepted when
+  reading); `none` means never link it); the `atID` atom of the album
+  artist's own `.m4a` songs, read only from songs whose artist equals the
+  album artist (a guest's song names the guest) — when they agree, that ID is
+  used, and when they disagree, the artist settles as `unclear` (linking
+  nothing) rather than falling through to the cache or a lookup; an earlier
+  answer kept in the host's cache; a lookup.
+- **Lookup.** The public iTunes Search API, one request at a time at most
+  every 3.3 s, as Apple allows about 20 a minute. Titles match when they are
+  equal without bracketed parts, " - " tails and "feat." tails, after
+  folding case and punctuation, and lengths when they are within 3 s. For
+  each album artist the lookup first searches Apple's artists for its name
+  and reads the song list of each artist whose name is exactly the album
+  artist's (at most three): an artist whose list holds one of the album
+  artist's songs supports its ID. This finds most artists in two to four
+  requests; Apple's song search misses many songs an artist's own list
+  holds (OBSERVED). Failing that, it searches for up to three of the songs by
+  artist name and title, and stops at the first match: a result supports
+  its ID when it is the same recording and credits the album artist first,
+  alone or before others ("Artist & Guest", listed under the first
+  performer's ID). Such an ID is then confirmed by an artist lookup: its
+  own name must be the album artist, which turns away a duo listed under
+  its first member's ID. More than one supported ID is unclear and links
+  nothing. The country is the setting `store-country` (default `us`).
+  Requests carry only the search, the IDs and a `rustunes/<version>` user
+  agent.
+- **When.** Right after the command's arguments are read, before discovery
+  and before the phone is reached, so a slow lookup never holds a phone
+  session. The command says first how long the lookups take when that is over
+  a minute. A request Apple answers with any status but 200 (it answers 403
+  when asked too fast) waits a minute and is tried once more; a second such
+  answer, or no network, stops the lookups for the run. The album artists
+  not reached then go without an ID, the run goes on, and one warning says
+  so (`artist_lookup_stopped`); nothing about a lookup ever fails a command,
+  except a cache file that is not private (below).
+- **One run at a time.** A run that needs a request — or has a damaged cache
+  file to rotate aside — first takes the lookup lock, a private
+  `artist-links.lock` beside the cache, and holds it until its last answer is
+  saved; a run whose album artists are all answered and whose cache is
+  readable takes none. A second run waits for it, says so once
+  (`artist_lookup_waiting`), then reads the cache again and asks only about
+  what is still unanswered, after one pause at Apple's pace. So runs side by
+  side, such as a GUI's `plan` beside a `sync`, never ask Apple faster than
+  one run does, and never save over each other's answers.
+- **Cache.** `artist-links.json` in the default state directory, per
+  country and folded name: a found ID is kept until
+  `config artist-link "<album artist>" auto` drops it (in every country);
+  "not found" and "unclear" are asked again after 30 days. Each answer is
+  saved as it comes, replacing the file whole, so a run stopped by Ctrl-C,
+  a kill or an error keeps every answer it had. A file this version cannot
+  read (damaged, or another schema) is kept as `artist-links.json.damaged`
+  and the cache starts again (`artist_lookups_damaged`); one that cannot be
+  read at all is left as it is, and the run saves nothing over it
+  (`artist_lookups_unreadable`). A link, or a file the group or others can
+  read, is refused, as every private state file is.
+- **Plans.** The planner gives each new song in scope its album artist's ID
+  (`apple_music_artist_id` on the additive plan row), and the plan keeps the
+  whole map (`apple_music_artist_ids`). Each ID is a string, as every
+  identifier is. Both are omitted when empty, so a plan without links is
+  unchanged. `apply` and saved-plan rebuilding use the plan's map and make no
+  lookup; `plan` lists each album artist's result.
+- **Sending.** An insert carries `store_info: {artist_id}` beside `item`
+  when its row has an ID. Recovery rebuilds a recorded insert with the ID
+  read back from the operation it sent, since the file does not hold it. The
+  full SQL model of an ordinary insert (section 7.4) has no album-artist
+  `store_id`, so such an insert is proven by the catalogue verifier instead.
+- **Tags.** After a `sync` or `push` (not `plan`, not a dry run), each ID
+  found by a lookup (now or earlier, or read from a tag that repeats one the
+  cache holds) is written as an `atID` atom into the album artist's own
+  `.m4a` songs that have none, so the next host reads it from the file.
+  Hand-set IDs, and tag IDs no lookup found, are not written. The atom goes at the end of
+  the `ilst`; its parents grow and chunk offsets move with it. The edit is
+  undone in memory and must give back the original bytes, and the new file
+  must read back the ID with the same audio and tags. The new bytes go to a
+  private file beside the song, which replaces it only if the song is still
+  the one read; a link, a file with several names, or a failure leaves the
+  song as it was, with a warning. A sent song whose file takes an `atID`
+  stays matched by its audio, with no catalogue difference (tested).
+- **Turning it off** stops the lookups and the tag writes. IDs already on
+  the phone or in files stay.
+
 ## 10. Output for other programs
 
 DESIGN. `--message-format json` makes every command print JSON records instead
@@ -2151,12 +2272,14 @@ sync captures the phone's state before each batch, so it moves between
 | `index_audio` | Identifying each track's audio on the phone: cached fingerprints are reused; changed or new files are copied. |
 | `read_snapshot` | Reading a saved snapshot instead of the phone. |
 | `inspect_sources` | Reading and fingerprinting the local source files. |
+| `artist_lookup` | With `link-artists` on, looking album artists up on Apple Music before the phone is reached (section 9.6). |
 | `revalidate_sources` | Checking the planned sources again before they are sent. |
 | `compare` | Comparing sources with the phone and the journal: the plan. |
 | `add` | Adding tracks one native session each (`--batch-size 1`). |
 | `insert` | Adding tracks in insert batches: uploads and their verification. |
 | `covers` | Sending and verifying covers that did not ride with their tracks. |
 | `metadata` | Sending tag updates in metadata sessions. |
+| `artist_tags` | With `link-artists` on, after `sync` or `push`: writing the Apple Music artist IDs found into `.m4a` source files (section 9.6). |
 | `remove` | Removing tracks in removal batches (`delete`, `prune`, `clear`, `sync`'s removals, replacements). |
 | `verify_audio`, `verify_artwork` | `verify` reading back audio and covers. |
 | `pull_tracks` | `pull --tracks` copying phone tracks into the library. |
@@ -2173,13 +2296,13 @@ sync captures the phone's state before each batch, so it moves between
 | Field | |
 |-------|-|
 | `phase` | The step (section 10.3). It also names the progress stream. |
-| `unit` | What `done` and `total` count: `tracks`, `files`, `covers`, `batches`, `sessions`, `frames`, `seconds`. |
+| `unit` | What `done` and `total` count: `tracks`, `files`, `covers`, `batches`, `sessions`, `frames`, `seconds`, `artists`. |
 | `done`, `total` | Items finished, of how many. `total` is `null` when not known in advance. |
 | `bytes_done`, `bytes_total` | Present when the step moves bytes: uploads, copies from the phone, source reads. |
 | `percent` | 0–100, by bytes when the stream counts them, else by items, counting the part of the current item its `current.bytes_done` shows; `null` without a total. |
 | `eta_ms` | Estimated milliseconds until this phase completes, from its average rate since the phase began (bytes when counted); `null` until there is a rate (after a second of progress), `0` when complete. Fixed costs at a phase's start (a session's setup before its first upload, the stat of every file before an index pass) count against the rate, so the first estimates run high and then fall; smooth them, or show them only after a few seconds. |
 | `rate_per_second`, `bytes_per_second` | The average rates behind the estimate; `null` until known. |
-| `current` | The item in hand, where there is one: a source `path` (relative to the source root), a `track_id` (16 hex digits), `title` and `artist`, and its own `bytes_done`/`bytes_total`; or the `batch` of `batches` under way. |
+| `current` | The item in hand, where there is one: a source `path` (relative to the source root), a `track_id` (16 hex digits), `title` and `artist`, and its own `bytes_done`/`bytes_total`; an `album_artist` during `artist_lookup`; or the `batch` of `batches` under way. |
 | `message` | The sentence the terminal shows for it, when there is one. |
 
 Records of one phase are at least 250 ms apart: an update sooner after the
@@ -2231,6 +2354,11 @@ its details.
 | `updates_scheduled` | info | `tracks`, `sessions` |
 | `sync_continuing` | info | `remaining`: actions a fresh sync runs one per session |
 | `converting_flacs` | info | `directory` |
+| `artist_lookup` | info | `artists`, `estimate_seconds`: this many album artists need an Apple Music lookup, which takes about that long at Apple's pace; the text gives the time when it is over a minute (section 9.6) |
+| `artist_lookup_slowed` | info | `wait_seconds`: Apple refused a request, and the next try waits that long |
+| `artist_lookup_waiting` | info | Another run is looking album artists up on Apple Music; this one waits for it, then uses its answers |
+| `artist_links` | info | `linked`, `not_found`, `unclear`, `not_looked_up`, `requests`: what the album artists of this run came to |
+| `artist_tags_written` | info | `written`: `.m4a` files that took an artist ID |
 | `replacement_phase` | info | `coordination`, `phase` |
 | `artwork_started` | info | `track_id` |
 | `insertion_verified` | info | |
@@ -2249,6 +2377,10 @@ its details.
 | `nothing_sent` | warning | `sync` removed nothing it needed to remove, so it sent nothing |
 | `sync_resuming` | warning | `reason`: an insert batch was cut short and undone; a fresh sync adds the rest |
 | `cover_left_out` | warning | `path` |
+| `artist_lookup_stopped` | warning | `not_looked_up`, `error`: a lookup failed, so the rest of this run's album artists go without an ID; the run goes on, and the next run asks again |
+| `artist_lookups_damaged` | warning | `kept`: the saved lookups could not be read as such; the file was kept under this name and the lookups start again |
+| `artist_lookups_unreadable` | warning | `error`: the saved lookups could not be read; the file stays as it is and this run keeps none of its answers |
+| `artist_tags_not_written` | warning | `written`, `failed` (each a `path` and an `error`): files left as they were |
 | `flac_refused` | warning | `path`, `reason`: its conversion failed while it was being sent; the `sync` report lists it with stage `send` |
 | `updates_refused` | warning | `reason` |
 | `recapturing` | warning | the catalogue changed or a connection dropped; the capture runs once more |
@@ -2280,6 +2412,7 @@ see the proposal.
 | `replace_tracks` | `sync --replace-library`, `--replace-changed` | `tracks`, `sources` |
 | `apply_change_plan` | `apply` of a plan that removes tracks | `removals`, `additions`, `updates` |
 | `send_edit` | `metadata set` | `tracks` |
+| `link_artists` | `config link-artists on` | `writes_files`, `sends_to_apple`: the prompt says what is sent to Apple and that `sync` and `push` write into `.m4a` files, and asks for a backup first. Declining leaves `link_artists` unchanged (off, or `"unusable"` if the stored value cannot be read) and the command ends with outcome `declined` and exit code 0 |
 
 ### 10.7 `report`
 
@@ -2293,8 +2426,9 @@ command may write several reports: `sync` writes `removal`, `plan` and `sync`.
 
 | Kind | Written by | Holds |
 |------|------------|-------|
-| `plan` | `plan`, `sync`, `push`, `apply` | The plan's counts (`additions`, `matched`, `updates`, `conflicts`, `skipped`), `ready`, `actions` (`add`, `update` with its `changes`, `conflict`, `skip`, `finish_cover` and `send_cover` (these two with the cover's `bytes`); each with its `path`), `blockers`, `artwork_recent_resets`, `preserved_unmatched_device_tracks`, `excluded_sources`. A `conflict` holds the run and carries `code`, a plain `reason` and the planner's `message`; a `skip` is a source left out, with `code`, a plain `reason` (what is wrong and how to fix it) and the refusal in full as `detail`. A plan whose only refusals are skips is `ready`. Tracks it keeps as they are are only counted. |
+| `plan` | `plan`, `sync`, `push`, `apply` | The plan's counts (`additions`, `matched`, `updates`, `conflicts`, `skipped`), `ready`, `actions` (`add` (with `convert_flac`), `update` with its `changes`, `conflict`, `skip`, `finish_cover` and `send_cover` (these two with the cover's `bytes`); each with its `path`), `blockers`, `artwork_recent_resets`, `preserved_unmatched_device_tracks`, `excluded_sources`. A `conflict` holds the run and carries `code`, a plain `reason` and the planner's `message`; a `skip` is a source left out, with `code`, a plain `reason` (what is wrong and how to fix it) and the refusal in full as `detail`. A plan whose only refusals are skips is `ready`. Tracks it keeps as they are are only counted. |
 | `plan_document` | `plan` | The complete saved plan, as `plan --json` prints it. |
+| `artist_links` | `plan` with `link-artists` on | `artists`: each album artist of the selection (`album_artist`) and its `result`: `linked` (with `apple_music_artist_id` and `from`: `setting`, `tag`, `saved` or `apple_music`), `never`, `not_found`, `unclear` (with the `apple_music_artist_ids` that fit), or `not_looked_up`. |
 | `change_plan` | `plan --remove-missing`, `--add-remove`, `--replace-changed`, `--replace-library`; `apply` of such a plan | The plan, as `plan --json` prints it. |
 | `change_apply` | `apply` | `outcome`, `removed`/`removals`, `additions`, `updates`, `message` |
 | `apply` | `sync`, `push` and `apply` when they send one track per session or check a plan | `result` (`preflight`, `unchanged`, `completed`), `additions`, `metadata_updates`, `message` |
@@ -2321,7 +2455,7 @@ command may write several reports: `sync` writes `removal`, `plan` and `sync`.
 | `validation` | `validate` | As `validate --json` prints it. |
 | `scan` | `scan` | As `scan --json` prints it. |
 | `cache_statistics`, `cache_prune` | `cache stats`, `cache prune` | As `--json` prints them. |
-| `config` | `config library`, `config convert-flac` | `file`, `changed`, and `library` (`null` when unset) or `convert_flac` |
+| `config` | `config library`, `convert-flac`, `link-artists`, `store-country`, `artist-link` | `file`, `changed`, and the setting: `library` (`null` when unset), `convert_flac`, `link_artists` (boolean, or `unusable` when `config link-artists on` is declined over a stored value that cannot be read), `store_country`; `artist-link` gives `album_artist` and `artist_link` (an Apple Music artist ID as a string, `none`, `auto`, or `unusable` when the entry or the whole `artist_links` table cannot be read), or without a name all of them as `artist_links` (an object, or `unusable` when `artist_links` is not an object) |
 | `completions` | `completions` | `shell`, `script` |
 | `probe` | `probe` | `frames` (`command`, `payload_bytes`), `sync_allowed`, `ping_sent`, `pong`, `pong_session`, `trace_dir`, `message` |
 | `syslog` | `syslog` | `lines`, `output`, `message` |
@@ -2337,7 +2471,7 @@ command may write several reports: `sync` writes `removal`, `plan` and `sync`.
 |-------|-|
 | `ok` | `exit_code` is 0. |
 | `exit_code` | As in the table of section 10.1. |
-| `outcome` | `completed`, `dry_run`, `checked` (a saved plan or evidence checked offline), `nothing_to_do`, `blocked`, `cancelled`, `findings` (`verify`, `scan`), `unsupported` (`validate`), `incomplete` (exit code 3 for another reason), `failed` (exit code 1), `usage_error` (exit code 2). |
+| `outcome` | `completed`, `dry_run`, `checked` (a saved plan or evidence checked offline), `nothing_to_do`, `declined` (an opt-in prompt such as `config link-artists on` declined, exit code 0), `blocked`, `cancelled`, `findings` (`verify`, `scan`), `unsupported` (`validate`), `incomplete` (exit code 3 for another reason), `failed` (exit code 1), `usage_error` (exit code 2). |
 | `error` | With `failed` and `usage_error`: `message` and its `causes`, outermost first. |
 
 ### 10.9 A session
@@ -2501,7 +2635,7 @@ These were decided and tested, not discovered:
 - `push`, a mirroring `sync` with a confirmed removal, the replacements and
   `pull` as separate commands with stated losses (section 4.5);
 - a conservative refusal list (section 1.3);
-- no backup, no source modification (section 1.2);
+- no backup, and no source modification except opt-in `.m4a` `atID` tagging under `config link-artists on` (sections 1.2 and 9.6);
 - stat-keyed fingerprint cache keyed by the phone's UDID, cover proof and
   source caches, proportional verification, no phone hashing (sections 4.2
   and 6);

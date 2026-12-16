@@ -52,6 +52,7 @@ fn member(name: &str, album: u64, cover: Option<Cover>, keep_album_image: bool) 
         keep_album_image,
         conversion: None,
         convert: false,
+        apple_music_artist_id: None,
     }
 }
 
@@ -254,6 +255,7 @@ fn pending(path: &Path) -> Member {
         keep_album_image: false,
         conversion: None,
         convert: true,
+        apple_music_artist_id: None,
     }
 }
 

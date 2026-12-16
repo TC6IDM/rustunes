@@ -250,11 +250,12 @@ async fn apply_step(
     let operation_timestamp = SystemTime::now();
     let mut planner = Planner::new(&current.catalog, &journal.reserved_pids()?);
     let selected = planner.plan(&source.metadata, candidates)?;
-    let operation = insert::prepare_live(
+    let operation = insert::prepare_live_linked(
         &source.metadata,
         &selected,
         &current.catalog,
         operation_timestamp,
+        row.apple_music_artist_id,
     )?;
     ensure!(
         selected.album_pid() == album_id
@@ -549,6 +550,7 @@ mod codec_gate_tests {
             mp3: None,
             mp3_insertion: None,
             convert_flac: false,
+            apple_music_artist_id: None,
             validation_issues: Vec::new(),
             matches: Vec::new(),
             artwork: ArtworkDecision::NoSourceCoverPreserveExisting,

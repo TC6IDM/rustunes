@@ -103,8 +103,36 @@ fn an_mp3_goes_by_batch_with_apples_timing_and_no_authority() {
     prepared.ensure_batch_insertion_allowed().unwrap();
     let catalog = music_protocol::test_support::catalogue::collection_catalog(13);
     let bytes = prepared
-        .operation_with_metadata(envelope(), ids(), &catalog)
+        .operation_with_metadata(envelope(), ids(), &catalog, None)
         .unwrap();
+    // An Apple Music artist ID adds `store_info` beside `item`, and nothing
+    // else.
+    let linked = prepared
+        .operation_with_metadata(
+            envelope(),
+            ids(),
+            &catalog,
+            music_protocol::media::artist_id::AppleMusicArtistId::new(77),
+        )
+        .unwrap();
+    let operation = |bytes: &[u8]| {
+        plist::Value::from_reader(std::io::Cursor::new(bytes))
+            .unwrap()
+            .as_dictionary()
+            .unwrap()["operations"]
+            .as_array()
+            .unwrap()[1]
+            .as_dictionary()
+            .unwrap()
+            .clone()
+    };
+    let mut with = operation(&linked);
+    let store = with.remove("store_info").unwrap();
+    assert_eq!(
+        store.as_dictionary().unwrap()["artist_id"].as_signed_integer(),
+        Some(77)
+    );
+    assert_eq!(with, operation(&bytes));
     let wire = plist::Value::from_reader(std::io::Cursor::new(bytes)).unwrap();
     let root = wire.as_dictionary().unwrap();
     assert_eq!(root["revision"].as_unsigned_integer(), Some(18));
@@ -569,7 +597,7 @@ fn ordinary_metadata_builder_preserves_rich_scalars_without_opening_execution() 
     let prepared = PreparedSource::read_expected(&path, &source).unwrap();
     let catalog = music_protocol::test_support::catalogue::collection_catalog(13);
     let operation = prepared
-        .operation_with_metadata(envelope(), ids(), &catalog)
+        .operation_with_metadata(envelope(), ids(), &catalog, None)
         .unwrap();
     let wire = plist::Value::from_reader(std::io::Cursor::new(operation)).unwrap();
     let item = wire.as_dictionary().unwrap()["operations"]

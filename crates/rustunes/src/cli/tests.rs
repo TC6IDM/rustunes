@@ -165,7 +165,9 @@ async fn deletion_id_errors_remain_runtime_errors_before_engine_effects() {
                 args.push("--json");
             }
             let cli = Cli::try_parse_from(args).unwrap();
-            let error = super::dispatch(cli, &engine, false).await.unwrap_err();
+            let error = super::dispatch(cli, &engine, false, None)
+                .await
+                .unwrap_err();
             assert_eq!(error.to_string(), message);
         }
     }
@@ -585,7 +587,7 @@ async fn the_convert_flac_setting_reaches_the_saved_plan() {
             let cli = Cli::try_parse_from(args).unwrap();
             // A FLAC needs a journal to be added, so the plan holds a
             // conflict; it is saved even so.
-            let _ = Box::pin(super::dispatch(cli, &engine, convert_flac))
+            let _ = Box::pin(super::dispatch(cli, &engine, convert_flac, None))
                 .await
                 .unwrap();
             assert_eq!(recorded(&output), expected, "{kind:?}");
@@ -604,7 +606,7 @@ async fn the_convert_flac_setting_reaches_the_saved_plan() {
         .unwrap();
         // The dry run's later checks reach for the phone; the plan is saved
         // before them.
-        let _ = Box::pin(super::dispatch(cli, &engine, convert_flac)).await;
+        let _ = Box::pin(super::dispatch(cli, &engine, convert_flac, None)).await;
         let plans: Vec<_> = walk(&runs)
             .into_iter()
             .filter(|file| file.file_name().is_some_and(|name| name == "plan.json"))
@@ -863,4 +865,129 @@ fn a_pull_that_could_check_no_cover_asks_for_a_report_instead_of_promising_a_syn
     assert!(text.contains(crate::engine::COVERS_UNCHECKABLE), "{text}");
     assert!(!text.contains("next sync"), "{text}");
     assert_eq!(super::pull::covers_text(0, 0, true), None);
+}
+
+#[tokio::test]
+async fn blocked_push_does_not_write_artist_id_tags() {
+    use crate::engine::{
+        planning::{
+            artist_links::{self, AppleMusicArtistId, FoundBy, Outcome, Resolution},
+            source_collection,
+        },
+        state::journal::test_support,
+    };
+    let t = test_support::Temp::new();
+    let (_, state) = test_support::elsewhere_capture(&t);
+    let capture = t.0.join("capture");
+    let music = t.0.join("music");
+    std::fs::create_dir(&music).unwrap();
+    let m4a = music.join("song.m4a");
+    std::fs::copy(
+        crate::test_fixtures::workspace_root().join("tests/fixtures/tone-alac.m4a"),
+        &m4a,
+    )
+    .unwrap();
+    // Adding a FLAC without a journal causes a blocking conflict in the plan.
+    std::fs::copy(
+        crate::test_fixtures::workspace_root().join("tests/fixtures/tone-flac.flac"),
+        music.join("blocker.flac"),
+    )
+    .unwrap();
+    let selection = source_collection::select(&music, &Default::default()).unwrap();
+    let sources = source_collection::inspect(&selection).unwrap();
+    let artists = artist_links::songs(&sources, false);
+    assert_eq!(artists.len(), 1);
+    let artist_name = artists[0].album_artist.clone();
+    let mut resolution = Resolution::default();
+    resolution.artists.insert(
+        artist_name.clone(),
+        Outcome::Linked {
+            apple_music_artist_id: AppleMusicArtistId::new(42).unwrap(),
+            from: FoundBy::AppleMusic,
+        },
+    );
+    resolution.found_by_lookup.insert(artist_name);
+    let links = super::artist_lookup::Linked {
+        artists,
+        resolution,
+    };
+    assert_eq!(
+        artist_links::tags_to_write(&links.artists, &links.resolution).len(),
+        1
+    );
+
+    let engine = crate::engine::offline_test_engine(&t.0.join("no-usbmuxd"));
+    let cli = Cli::try_parse_from([
+        "tool",
+        "push",
+        music.to_str().unwrap(),
+        "--snapshot",
+        capture.to_str().unwrap(),
+        "--state-dir",
+        state.to_str().unwrap(),
+    ])
+    .unwrap();
+    let exit = Box::pin(super::dispatch(cli, &engine, false, Some(links)))
+        .await
+        .unwrap();
+    assert_eq!(exit, std::process::ExitCode::from(3));
+    assert_eq!(
+        music_protocol::media::artist_id::read(&m4a).unwrap(),
+        None,
+        "a blocked push must not modify .m4a source files"
+    );
+}
+
+#[test]
+fn config_subcommands_keep_short_about_and_full_long_about() {
+    let command = Cli::command();
+    let config = command
+        .find_subcommand("config")
+        .expect("config subcommand");
+    let link_artists = config
+        .find_subcommand("link-artists")
+        .expect("link-artists subcommand");
+    let link_about = link_artists
+        .get_about()
+        .expect("link-artists about")
+        .to_string();
+    let link_long = link_artists
+        .get_long_about()
+        .expect("link-artists long_about")
+        .to_string();
+    assert!(
+        link_about.len() <= 160,
+        "link-artists about too long ({} chars): {link_about}",
+        link_about.len()
+    );
+    assert!(
+        link_long.contains("back up your library folder"),
+        "{link_long}"
+    );
+    assert!(
+        link_long.contains("Turning it off stops the lookups"),
+        "{link_long}"
+    );
+
+    let artist_link = config
+        .find_subcommand("artist-link")
+        .expect("artist-link subcommand");
+    let artist_about = artist_link
+        .get_about()
+        .expect("artist-link about")
+        .to_string();
+    let artist_long = artist_link
+        .get_long_about()
+        .expect("artist-link long_about")
+        .to_string();
+    assert!(
+        artist_about.len() <= 160,
+        "artist-link about too long ({} chars): {artist_about}",
+        artist_about.len()
+    );
+    assert!(artist_long.contains("music.apple.com"), "{artist_long}");
+    assert!(
+        artist_long.contains("list the artists set by hand"),
+        "{artist_long}"
+    );
 }

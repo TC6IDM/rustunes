@@ -144,6 +144,7 @@ fn flac(name: &str, cover: Option<Cover>) -> Member {
         keep_album_image: false,
         conversion: None,
         convert: true,
+        apple_music_artist_id: None,
     }
 }
 
@@ -156,6 +157,7 @@ fn alac(name: &str) -> Member {
             metadata: music_protocol::media::metadata::read(path).unwrap(),
         },
         convert: false,
+        apple_music_artist_id: None,
         source: path.to_owned(),
         ..flac(name, None)
     }

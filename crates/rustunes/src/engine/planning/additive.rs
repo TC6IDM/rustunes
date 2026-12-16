@@ -11,6 +11,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::{
+    engine::planning::artist_links,
     engine::planning::candidates::destination_folders,
     engine::planning::collections::{CandidateIds, PlannedTrack, Planner},
     engine::planning::source_collection::mp3::preparation::PreparedSource,
@@ -42,6 +43,10 @@ pub struct Plan {
     /// from it.
     #[serde(skip_serializing_if = "is_false")]
     pub convert_flac: bool,
+    /// The `link-artists` setting's answers: the Apple Music artist ID each
+    /// album artist's new M4A songs send. Absent while it is off.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub apple_music_artist_ids: super::ArtistIds,
     pub source_root: String,
     pub selection: SelectionScope,
     pub exclusions: Vec<ExcludedSource>,
@@ -198,6 +203,10 @@ pub struct SourceDecision {
     /// This FLAC's addition sends an ALAC converted from it.
     #[serde(skip_serializing_if = "is_false")]
     pub convert_flac: bool,
+    /// The Apple Music artist ID this addition sends as
+    /// `store_info.artist_id` (`link-artists`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub apple_music_artist_id: Option<crate::engine::planning::artist_links::AppleMusicArtistId>,
     pub validation_issues: Vec<source_validation::Issue>,
     pub matches: Vec<ExistingMatch>,
     pub artwork: ArtworkDecision,
@@ -729,7 +738,16 @@ fn build_inner_with_control(
                         &folders,
                         &mut reserved_paths,
                     ) {
-                        Ok(decision) => decision,
+                        Ok(decision) => {
+                            row.apple_music_artist_id = artist_links::apple_music_artist_id(
+                                &sources.apple_music_artist_ids,
+                                artist_links::alac_linkable(
+                                    &source.metadata,
+                                    source.fingerprint.file_bytes,
+                                ),
+                            );
+                            decision
+                        }
                         Err(error) => conflict("candidate_or_grouping_conflict", error.to_string()),
                     };
                 } else {
@@ -857,6 +875,14 @@ fn build_inner_with_control(
                                 row.artwork =
                                     artwork_decision(cover, &[], catalog, index, &journal);
                                 row.convert_flac = converts;
+                                row.apple_music_artist_id = artist_links::apple_music_artist_id(
+                                    &sources.apple_music_artist_ids,
+                                    artist_links::other_linkable(
+                                        &source.source,
+                                        &source.relative_path,
+                                        sources.convert_flac,
+                                    ),
+                                );
                                 if let Some(report) = row.mp3_insertion.as_mut() {
                                     report.insertion_route = Some("insert_batch");
                                     report.required_qualification = if converts {
@@ -911,6 +937,7 @@ fn build_inner_with_control(
             mp3: None,
             mp3_insertion: None,
             convert_flac: false,
+            apple_music_artist_id: None,
             validation_issues: Vec::new(),
             matches: Vec::new(),
             artwork: ArtworkDecision::UnavailableUntilSourceValidated,
@@ -933,6 +960,7 @@ fn build_inner_with_control(
         mode: "additive_dry_run",
         preserve_existing_tracks,
         convert_flac: sources.convert_flac,
+        apple_music_artist_ids: sources.apple_music_artist_ids.clone(),
         source_root: sources
             .root
             .to_str()
@@ -1274,6 +1302,7 @@ fn mp3_row(
         mp3: Some(source.source.clone()),
         mp3_insertion: preparation,
         convert_flac: false,
+        apple_music_artist_id: None,
         validation_issues: music_protocol::media::mpeg::cover_left_out(&source.source.artwork)
             .map(|why| source_validation::Issue::cover_left_out(&why))
             .into_iter()
@@ -1535,6 +1564,7 @@ fn source_row(source: &SourceTrack) -> SourceDecision {
         mp3: None,
         mp3_insertion: None,
         convert_flac: false,
+        apple_music_artist_id: None,
         validation_issues: Vec::new(),
         matches: Vec::new(),
         artwork: ArtworkDecision::UnavailableUntilSourceValidated,
