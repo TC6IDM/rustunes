@@ -255,6 +255,9 @@ fn joined(values: &[String], field: &str) -> Result<Vec<String>> {
     if distinct.len() > 1 {
         for value in &distinct {
             valid(value, field)?;
+            if field == "artist" {
+                ensure!(!value.trim().is_empty(), "invalid {field} text");
+            }
         }
         return Ok(vec![distinct.join(", ")]);
     }
@@ -280,11 +283,24 @@ fn numbering(number: Option<u32>, total: Option<u32>, field: &str) -> Result<()>
 /// composers and their sort names are joined (see `joined`); every other
 /// repeated field, and every repeated field of another format, is refused.
 /// An empty value is no value.
+///
+/// With credits (`Source::credits`) the artist and album artist are theirs,
+/// joined from every value of those fields in any format; a FLAC's repeated
+/// sort artist is still joined as without credits, while other formats' sort
+/// artist and any format's kept sort album artist are not joined.
 pub fn project(source: &Source) -> Result<Metadata> {
-    project_tags(&source.metadata, source.format() == Format::Flac)
+    project_tags(
+        &source.metadata,
+        source.format() == Format::Flac,
+        source.credits.as_ref(),
+    )
 }
 
-fn project_tags(tags: &Tags, flac: bool) -> Result<Metadata> {
+fn project_tags(
+    tags: &Tags,
+    flac: bool,
+    credits: Option<&crate::media::credits::Credits>,
+) -> Result<Metadata> {
     numbering(tags.track, tags.track_total, "track")?;
     numbering(tags.disc, tags.disc_total, "disc")?;
     // A full date (`2024-05-01`, `2024-05-01T07:00:00Z`) gives its year.
@@ -308,33 +324,75 @@ fn project_tags(tags: &Tags, flac: bool) -> Result<Metadata> {
             "numeric ID3 genres require an explicit label mapping"
         );
     }
-    let (artist, sort_artist, composer, sort_composer) = if flac {
+    let (composer, sort_composer) = if flac {
         (
-            joined(&tags.artist, "artist")?,
-            joined(&tags.sort_artist, "sort artist")?,
             joined(&tags.composer, "composer")?,
             joined(&tags.sort_composer, "sort composer")?,
         )
     } else {
-        (
-            tags.artist.clone(),
-            tags.sort_artist.clone(),
-            tags.composer.clone(),
-            tags.sort_composer.clone(),
-        )
+        (tags.composer.clone(), tags.sort_composer.clone())
     };
+    if let Some(c) = credits {
+        // Artist and album-artist values are joined by the caller; a FLAC's
+        // repeated sort artist is joined as without credits, while other
+        // formats' sort artist and any format's kept sort album artist still
+        // refuse a second value.
+        if flac {
+            text(
+                &joined(&tags.sort_artist, "sort artist")?,
+                "sort artist",
+                false,
+            )?;
+        } else {
+            text(&tags.sort_artist, "sort artist", false)?;
+        }
+        if c.sort_album_artist.is_some() {
+            text(&tags.sort_album_artist, "sort album artist", false)?;
+        }
+    }
+    // A missing artist is named after a missing title, below.
+    let crate::media::credits::ArtistFields {
+        artist,
+        sort_artist,
+        album_artist,
+        sort_album_artist,
+    } = crate::media::credits::ArtistFields::of(
+        credits,
+        [
+            &tags.artist,
+            &tags.sort_artist,
+            &tags.album_artist,
+            &tags.sort_album_artist,
+        ],
+        |value, field| {
+            value
+                .and_then(crate::media::metadata::tag_value)
+                .map(|v| valid(v, field).map(|()| v.to_owned()))
+                .transpose()
+        },
+        |values, field| {
+            if flac && matches!(field, "artist" | "sort artist") {
+                text(&joined(values, field)?, field, false)
+            } else {
+                text(values, field, false)
+            }
+        },
+    )?;
+    let title = text(&tags.title, "title", true)?.context("missing title")?;
+    let artist = artist.context("missing artist")?;
+    ensure!(!artist.trim().is_empty(), "invalid artist text");
     Ok(Metadata {
         comment: crate::media::metadata::comment_text(&tags.catalogue_comments())?
             .map(str::to_owned),
         sort_title: text(&tags.sort_title, "sort title", false)?,
-        sort_artist: text(&sort_artist, "sort artist", false)?,
+        sort_artist,
         sort_album: text(&tags.sort_album, "sort album", false)?,
-        sort_album_artist: text(&tags.sort_album_artist, "sort album artist", false)?,
+        sort_album_artist,
         sort_composer: text(&sort_composer, "sort composer", false)?,
-        title: text(&tags.title, "title", true)?.context("missing title")?,
-        artist: text(&artist, "artist", true)?.context("missing artist")?,
+        title,
+        artist,
         album: text(&tags.album, "album", true)?.context("missing album")?,
-        album_artist: text(&tags.album_artist, "album artist", false)?,
+        album_artist,
         genre,
         composer: text(&composer, "composer", false)?,
         copyright: text(&tags.copyright, "copyright", false)?,
@@ -511,7 +569,7 @@ mod tests {
         sort: &[&str],
         flac: bool,
     ) -> Result<(Option<String>, Option<String>)> {
-        let m = project_tags(&tags(composer, sort), flac)?;
+        let m = project_tags(&tags(composer, sort), flac, None)?;
         Ok((m.composer, m.sort_composer))
     }
 
@@ -594,7 +652,7 @@ mod tests {
         // name says nothing.
         let mut empty = artists(&[""], &[""]);
         assert_eq!(
-            project_tags(&empty, true).unwrap_err().to_string(),
+            project_tags(&empty, true, None).unwrap_err().to_string(),
             "missing artist"
         );
         empty.artist = vec!["Artist A".into()];
@@ -602,7 +660,7 @@ mod tests {
         empty.copyright = vec![String::new()];
         empty.album_artist = vec![String::new()];
         empty.release_date = vec![String::new()];
-        let m = project_tags(&empty, false).unwrap();
+        let m = project_tags(&empty, false, None).unwrap();
         assert_eq!(
             (
                 &m.genre,
@@ -616,11 +674,11 @@ mod tests {
         // An emptied tag projects as a removed one.
         assert_eq!(
             m,
-            project_tags(&artists(&["Artist A"], &[]), false).unwrap()
+            project_tags(&artists(&["Artist A"], &[]), false, None).unwrap()
         );
         assert_eq!(
-            project_tags(&artists(&["Artist A"], &[]), true).unwrap(),
-            project_tags(&artists(&["Artist A"], &[""]), true).unwrap()
+            project_tags(&artists(&["Artist A"], &[]), true, None).unwrap(),
+            project_tags(&artists(&["Artist A"], &[""]), true, None).unwrap()
         );
     }
 
@@ -636,7 +694,7 @@ mod tests {
     #[test]
     fn a_flac_joins_its_distinct_artists_as_its_composers() {
         let joined = |a: &[&str], s: &[&str]| {
-            let m = project_tags(&artists(a, s), true).unwrap();
+            let m = project_tags(&artists(a, s), true, None).unwrap();
             (m.artist, m.sort_artist)
         };
         assert_eq!(
@@ -655,8 +713,11 @@ mod tests {
         );
         assert_eq!(joined(&["Artist A;Artist B"], &[]).0, "Artist A;Artist B");
         assert_eq!(joined(&["Artist A", "Artist B"], &["", ""]).1, None);
-        let refused =
-            |a: &[&str], s: &[&str]| project_tags(&artists(a, s), true).unwrap_err().to_string();
+        let refused = |a: &[&str], s: &[&str]| {
+            project_tags(&artists(a, s), true, None)
+                .unwrap_err()
+                .to_string()
+        };
         assert_eq!(
             joined(&["Artist A", ""], &[]).0,
             "Artist A",
@@ -680,8 +741,11 @@ mod tests {
             refused(&["Artist B"], &["B", "C", "D"]),
             "sort composer has 3 values in the file's tag; edit the tag to keep one"
         );
-        let refused =
-            |a: &[&str], s: &[&str]| project_tags(&artists(a, s), false).unwrap_err().to_string();
+        let refused = |a: &[&str], s: &[&str]| {
+            project_tags(&artists(a, s), false, None)
+                .unwrap_err()
+                .to_string()
+        };
         assert_eq!(
             refused(&["Artist A", "Artist B"], &[]),
             "artist has 2 values in the file's tag; edit the tag to keep one"
@@ -694,15 +758,197 @@ mod tests {
             let mut repeated = tags(&["Artist B", "Artist C"], &[]);
             repeated.title.push("Other Title".into());
             assert_eq!(
-                project_tags(&repeated, flac).unwrap_err().to_string(),
+                project_tags(&repeated, flac, None).unwrap_err().to_string(),
                 "title has 2 values in the file's tag; edit the tag to keep one"
             );
             let mut repeated = tags(&[], &[]);
             repeated.album_artist = vec!["Artist A".into(), "Artist B".into()];
             assert_eq!(
-                project_tags(&repeated, flac).unwrap_err().to_string(),
+                project_tags(&repeated, flac, None).unwrap_err().to_string(),
                 "album artist has 2 values in the file's tag; edit the tag to keep one"
             );
+        }
+    }
+
+    #[test]
+    fn credits_stand_in_for_every_artist_field_in_any_format() {
+        let credits = crate::media::credits::Credits {
+            artist: "Artist A; Artist B".into(),
+            sort_artist: Some("A, Artist".into()),
+            album_artist: Some("Artist A".into()),
+            sort_album_artist: None,
+        };
+        for flac in [true, false] {
+            // Repeated artist and album-artist values, refused without credits
+            // outside a FLAC, are what the credits were joined from.
+            let mut repeated = artists(&["Artist A", "Artist B"], &["A, Artist"]);
+            repeated.album_artist = vec!["Artist C".into(), "Artist D".into()];
+            repeated.sort_album_artist = vec!["C".into(), "D".into()];
+            let m = project_tags(&repeated, flac, Some(&credits)).unwrap();
+            assert_eq!(
+                (
+                    m.artist.as_str(),
+                    m.sort_artist.as_deref(),
+                    m.album_artist.as_deref(),
+                    m.sort_album_artist.as_deref()
+                ),
+                (
+                    "Artist A; Artist B",
+                    Some("A, Artist"),
+                    Some("Artist A"),
+                    None
+                )
+            );
+            assert_eq!(m.scalar().effective_artist(), "Artist A");
+            // A FLAC's repeated sort artist is still joined, as without
+            // credits; other formats refuse a second sort artist, and every
+            // format refuses a second sort album artist when kept.
+            let multi_sort = artists(&["Artist A", "Artist B"], &["A, Artist", "B, Artist"]);
+            let joined_sort = crate::media::credits::Credits {
+                sort_artist: Some("A, Artist, B, Artist".into()),
+                ..credits.clone()
+            };
+            if flac {
+                let m = project_tags(&multi_sort, true, Some(&joined_sort)).unwrap();
+                assert_eq!(m.sort_artist.as_deref(), Some("A, Artist, B, Artist"));
+                let bad_sort = artists(&["Artist A", "Artist B"], &["A, Artist", "Bad\x07"]);
+                assert_eq!(
+                    project_tags(&bad_sort, true, Some(&joined_sort))
+                        .unwrap_err()
+                        .to_string(),
+                    "invalid sort artist text"
+                );
+            } else {
+                assert_eq!(
+                    project_tags(&multi_sort, false, Some(&credits))
+                        .unwrap_err()
+                        .to_string(),
+                    "sort artist has 2 values in the file's tag; edit the tag to keep one"
+                );
+            }
+            let kept_sort_aa = crate::media::credits::Credits {
+                sort_album_artist: Some("C".into()),
+                ..credits.clone()
+            };
+            assert_eq!(
+                project_tags(&repeated, flac, Some(&kept_sort_aa))
+                    .unwrap_err()
+                    .to_string(),
+                "sort album artist has 2 values in the file's tag; edit the tag to keep one"
+            );
+            // A missing title is still named first; the credits' texts obey
+            // the catalogue's rules.
+            let untitled = Tags {
+                title: Vec::new(),
+                ..repeated.clone()
+            };
+            assert_eq!(
+                project_tags(&untitled, flac, Some(&credits))
+                    .unwrap_err()
+                    .to_string(),
+                "missing title"
+            );
+            let bad = crate::media::credits::Credits {
+                album_artist: Some("Artist\nA".into()),
+                ..credits.clone()
+            };
+            assert_eq!(
+                project_tags(&repeated, flac, Some(&bad))
+                    .unwrap_err()
+                    .to_string(),
+                "invalid album artist text"
+            );
+        }
+        // A FLAC with >1 ARTIST values containing separator-adjacent control
+        // whitespace succeeds when credits supply the cleaned artist credit.
+        let control_artists = artists(&["Artist A;\n", "Artist B"], &[]);
+        let clean = crate::media::credits::Credits {
+            artist: "Artist A; Artist B".into(),
+            sort_artist: None,
+            album_artist: Some("Artist A".into()),
+            sort_album_artist: None,
+        };
+        let m = project_tags(&control_artists, true, Some(&clean)).unwrap();
+        assert_eq!(m.artist, "Artist A; Artist B");
+        assert_eq!(m.album_artist.as_deref(), Some("Artist A"));
+    }
+
+    #[test]
+    fn whitespace_only_artist_and_empty_credits_are_refused() {
+        for flac in [true, false] {
+            let blank = artists(&["   "], &[]);
+            assert_eq!(
+                project_tags(&blank, flac, None).unwrap_err().to_string(),
+                "invalid artist text",
+                "flac={flac}"
+            );
+            let empty_credits = crate::media::credits::Credits {
+                artist: String::new(),
+                sort_artist: None,
+                album_artist: None,
+                sort_album_artist: None,
+            };
+            let populated = artists(&["; "], &[]);
+            assert_eq!(
+                project_tags(&populated, flac, Some(&empty_credits))
+                    .unwrap_err()
+                    .to_string(),
+                "missing artist",
+                "flac={flac}"
+            );
+            let blank_credits = crate::media::credits::Credits {
+                artist: "   ".into(),
+                sort_artist: None,
+                album_artist: None,
+                sort_album_artist: None,
+            };
+            assert_eq!(
+                project_tags(&populated, flac, Some(&blank_credits))
+                    .unwrap_err()
+                    .to_string(),
+                "invalid artist text",
+                "flac={flac}"
+            );
+        }
+        let mixed_blank = artists(&["Artist A", "   "], &[]);
+        assert_eq!(
+            project_tags(&mixed_blank, true, None)
+                .unwrap_err()
+                .to_string(),
+            "invalid artist text"
+        );
+    }
+
+    #[test]
+    fn whitespace_only_optional_tags_still_project() {
+        for flac in [true, false] {
+            let mut tags = artists(&["Artist A"], &["   "]);
+            tags.genre = vec!["   ".into()];
+            tags.copyright = vec!["   ".into()];
+            tags.composer = vec!["   ".into()];
+            tags.album_artist = vec!["   ".into()];
+            tags.sort_title = vec!["   ".into()];
+            tags.sort_album = vec!["   ".into()];
+            tags.sort_album_artist = vec!["   ".into()];
+            tags.sort_composer = vec!["   ".into()];
+            let projected = project_tags(&tags, flac, None).unwrap();
+            assert_eq!(projected.artist, "Artist A");
+            assert_eq!(projected.genre.as_deref(), Some("   "));
+            assert_eq!(projected.copyright.as_deref(), Some("   "));
+            assert_eq!(projected.sort_artist.as_deref(), Some("   "));
+            assert_eq!(projected.album_artist.as_deref(), Some("   "));
+
+            let credits = crate::media::credits::Credits {
+                artist: "Artist A".into(),
+                sort_artist: Some("   ".into()),
+                album_artist: Some("   ".into()),
+                sort_album_artist: Some("   ".into()),
+            };
+            let projected_with_credits = project_tags(&tags, flac, Some(&credits)).unwrap();
+            assert_eq!(projected_with_credits.artist, "Artist A");
+            assert_eq!(projected_with_credits.genre.as_deref(), Some("   "));
+            assert_eq!(projected_with_credits.copyright.as_deref(), Some("   "));
+            assert_eq!(projected_with_credits.sort_artist.as_deref(), Some("   "));
         }
     }
 

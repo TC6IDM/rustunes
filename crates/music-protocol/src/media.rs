@@ -7,6 +7,7 @@ pub mod artwork_inventory;
 pub mod audio_source;
 pub mod bitmap;
 pub mod container;
+pub mod credits;
 pub mod fingerprint;
 pub mod format;
 pub mod metadata;

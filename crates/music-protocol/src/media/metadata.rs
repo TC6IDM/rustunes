@@ -60,6 +60,10 @@ pub struct Metadata {
     pub sample_rate: u32,
     pub bit_depth: u8,
     pub channels: u8,
+    /// The artist fields chosen for this track, which stand in for its
+    /// artist tags when it is projected; `None` until they are chosen.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    credits: Option<crate::media::credits::Credits>,
 }
 
 pub fn read(path: &Path) -> Result<Metadata> {
@@ -226,6 +230,7 @@ fn from_mp4(mp4: &Mp4File, timing: crate::media::timing::Timing) -> Result<Metad
         sample_rate,
         bit_depth,
         channels,
+        credits: None,
     })
 }
 
@@ -405,15 +410,32 @@ pub fn comment_text<'a>(texts: &[&'a str]) -> Result<Option<&'a str>> {
 }
 
 impl Metadata {
+    /// The artist fields chosen for this track, if any.
+    pub fn credits(&self) -> Option<&crate::media::credits::Credits> {
+        self.credits.as_ref()
+    }
+
+    /// Projected with `credits` in place of the artist tags, or with the tags
+    /// again for `None`. A file read again takes the credits of the reading
+    /// it is checked against, so that the two compare by their tags.
+    pub fn set_credits(&mut self, credits: Option<crate::media::credits::Credits>) {
+        self.credits = credits;
+    }
+
     /// Compilation scope: canonical true compilation requires one explicit
     /// nonempty album artist. Missing/multiple aART compilation grouping has
     /// not been qualified. This does not authorize any existing-album aggregate
-    /// transition; collection planning independently checks that state.
+    /// transition; collection planning independently checks that state. With
+    /// credits, the tag's values are joined into one album artist.
     pub fn ensure_compilation_profile(&self) -> Result<()> {
         if self.compilation == Some(true) {
             let scalar = self.projected()?;
+            let tagged = match self.credits {
+                Some(_) => tag_values(&self.album_artist).next().is_some(),
+                None => tag_values(&self.album_artist).count() == 1,
+            };
             ensure!(
-                tag_values(&self.album_artist).count() == 1
+                tagged
                     && scalar
                         .album_artist
                         .is_some_and(|value| !value.trim().is_empty()),
@@ -458,23 +480,58 @@ impl Metadata {
             duplicates.is_empty(),
             "duplicate outer standard atoms are unprojectable: {duplicates:?}"
         );
+        // A text the catalogue can hold, from the tags or the chosen credits.
+        fn usable(text: &str) -> bool {
+            text.len() <= 4096 && !text.chars().any(char::is_control)
+        }
         // An empty value is no value: an emptied atom projects as a removed
         // one, and a required field left with none is missing.
         fn first<'a>(values: &'a [String], name: &str) -> Result<Option<&'a str>> {
             let Some(text) = tag_values(values).next() else {
                 return Ok(None);
             };
-            ensure!(
-                text.len() <= 4096 && !text.chars().any(char::is_control),
-                "invalid standard {name} text"
-            );
+            ensure!(usable(text), "invalid standard {name} text");
             Ok(Some(text))
         }
+        fn chosen<'a>(text: Option<&'a str>, name: &str) -> Result<Option<&'a str>> {
+            let Some(text) = text.and_then(tag_value) else {
+                return Ok(None);
+            };
+            ensure!(usable(text), "invalid {name} text");
+            Ok(Some(text))
+        }
+        let crate::media::credits::ArtistFields {
+            artist,
+            sort_artist,
+            album_artist,
+            sort_album_artist,
+        } = crate::media::credits::ArtistFields::of(
+            self.credits.as_ref(),
+            [
+                &self.artist,
+                &self.sort_artist,
+                &self.album_artist,
+                &self.sort_album_artist,
+            ],
+            chosen,
+            first,
+        )?;
+        let title = first(&self.title, "title")?.context("missing standard title")?;
+        let artist = artist.context("missing standard artist")?;
+        ensure!(
+            !artist.trim().is_empty(),
+            "invalid {}artist text",
+            if self.credits.is_some() {
+                ""
+            } else {
+                "standard "
+            }
+        );
         Ok(ScalarMetadata {
-            title: first(&self.title, "title")?.context("missing standard title")?,
-            artist: first(&self.artist, "artist")?.context("missing standard artist")?,
+            title,
+            artist,
             album: first(&self.album, "album")?.context("missing standard album")?,
-            album_artist: first(&self.album_artist, "album artist")?,
+            album_artist,
             genre: first(&self.genre, "genre")?,
             composer: first(&self.composer, "composer")?,
             copyright: first(&self.copyright, "copyright")?,
@@ -487,9 +544,9 @@ impl Metadata {
             disc_total: self.disc_total,
             comment: comment_text(&self.comment.iter().map(String::as_str).collect::<Vec<_>>())?,
             sort_title: first(&self.sort_title, "sort title")?,
-            sort_artist: first(&self.sort_artist, "sort artist")?,
+            sort_artist,
             sort_album: first(&self.sort_album, "sort album")?,
-            sort_album_artist: first(&self.sort_album_artist, "sort album artist")?,
+            sort_album_artist,
             sort_composer: first(&self.sort_composer, "sort composer")?,
         })
     }
@@ -828,6 +885,111 @@ mod tests {
                 .unwrap_err()
                 .to_string()
                 .contains("2 different values")
+        );
+    }
+
+    #[test]
+    fn credits_stand_in_for_the_artist_fields_and_join_a_compilations_tag() {
+        let mut m = retagged(|tag| {
+            tag.replace_atom(Atom::new(
+                AtomIdent::Fourcc(*b"\xa9ART"),
+                AtomData::UTF8("Artist A & Artist B".into()),
+            ));
+            tag.replace_atom(Atom::new(
+                AtomIdent::Fourcc(*b"soar"),
+                AtomData::UTF8("A, Artist".into()),
+            ));
+        })
+        .unwrap();
+        let plain = serde_json::to_value(m.projected().unwrap()).unwrap();
+        assert_eq!(plain["artist"], "Artist A & Artist B");
+        assert_eq!(plain["album_artist"], serde_json::Value::Null);
+        let credits = crate::media::credits::Credits {
+            artist: "Artist A; Artist B".into(),
+            sort_artist: None,
+            album_artist: Some("Artist A".into()),
+            sort_album_artist: Some("A, Artist".into()),
+        };
+        m.set_credits(Some(credits.clone()));
+        assert_eq!(m.credits(), Some(&credits));
+        let s = m.projected().unwrap();
+        assert_eq!(
+            (
+                s.artist,
+                s.artist_sort(),
+                s.album_artist,
+                s.album_artist_sort(),
+                s.effective_artist()
+            ),
+            (
+                "Artist A; Artist B",
+                "Artist A; Artist B",
+                Some("Artist A"),
+                Some("A, Artist"),
+                "Artist A"
+            )
+        );
+        // Without credits again, the tags.
+        m.set_credits(None);
+        assert_eq!(serde_json::to_value(m.projected().unwrap()).unwrap(), plain);
+        // A compilation whose album-artist tag holds two values: refused
+        // alone, sent joined with credits.
+        let mut compilation = retagged(|tag| {
+            for value in ["Various A", "Various B"] {
+                tag.insert(Atom::new(
+                    AtomIdent::Fourcc(*b"aART"),
+                    AtomData::UTF8(value.into()),
+                ));
+            }
+        })
+        .unwrap();
+        compilation.compilation = Some(true);
+        assert!(compilation.ensure_compilation_profile().is_err());
+        compilation.set_credits(Some(crate::media::credits::Credits {
+            album_artist: Some("Various A; Various B".into()),
+            ..credits
+        }));
+        compilation.ensure_compilation_profile().unwrap();
+
+        // Empty credits refuse as missing artist rather than falling back to
+        // raw tags; whitespace-only tags or credits are refused as invalid.
+        let mut sep = retagged(|tag| {
+            tag.replace_atom(Atom::new(
+                AtomIdent::Fourcc(*b"\xa9ART"),
+                AtomData::UTF8("; ".into()),
+            ));
+        })
+        .unwrap();
+        sep.set_credits(Some(crate::media::credits::Credits {
+            artist: String::new(),
+            sort_artist: None,
+            album_artist: None,
+            sort_album_artist: None,
+        }));
+        assert_eq!(
+            sep.projected().unwrap_err().to_string(),
+            "missing standard artist"
+        );
+        sep.set_credits(Some(crate::media::credits::Credits {
+            artist: "   ".into(),
+            sort_artist: None,
+            album_artist: None,
+            sort_album_artist: None,
+        }));
+        assert_eq!(
+            sep.projected().unwrap_err().to_string(),
+            "invalid artist text"
+        );
+        let blank = retagged(|tag| {
+            tag.replace_atom(Atom::new(
+                AtomIdent::Fourcc(*b"\xa9ART"),
+                AtomData::UTF8("   ".into()),
+            ));
+        })
+        .unwrap();
+        assert_eq!(
+            blank.projected().unwrap_err().to_string(),
+            "invalid standard artist text"
         );
     }
 

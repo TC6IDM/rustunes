@@ -145,6 +145,12 @@ pub struct Source {
     pub artwork: Vec<Picture>,
     pub audio_offset: u64,
     pub trailing_tag_bytes: u32,
+    /// The artist fields chosen for this track, which stand in for its
+    /// artist tags when it is projected (`projection::project`); `None`
+    /// until they are chosen. A file read again takes the credits of the
+    /// reading it is checked against.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credits: Option<crate::media::credits::Credits>,
 }
 impl Source {
     pub fn format(&self) -> crate::media::format::Format {
@@ -327,6 +333,7 @@ fn read_file(file: &mut File, size: u64) -> Result<Source> {
         artwork,
         audio_offset,
         trailing_tag_bytes,
+        credits: None,
     };
     source.transferred_identity()?;
     Ok(source)
