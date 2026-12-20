@@ -1202,6 +1202,306 @@ fn album_artist_change_with_the_full_set_regroups_all_three_levels() {
 }
 
 #[test]
+fn album_artist_change_without_representing_item_artist_leaves_item_artist_untouched() {
+    let world = World::new();
+    // Track 5 belongs to item_artist 12 ("Survivor", represented by track 2)
+    // and album 13 ("Third", represented by track 5). Make track 5 represent
+    // album_artist 20 ("Artist") too so it can move its album artist while
+    // NOT representing its item_artist (artist text unchanged).
+    for path in [&world.fixture.before, &world.fixture.after] {
+        Connection::open(path)
+            .unwrap()
+            .execute_batch(
+                "UPDATE album_artist SET representative_item_pid=5 WHERE album_artist_pid=20;",
+            )
+            .unwrap();
+    }
+    let before = world.before();
+    let updates = vec![update(
+        1005,
+        &[
+            ("artist", text("Survivor")),
+            ("sort_artist", text("Survivor")),
+            ("album", text("Third")),
+            ("sort_album", text("Third")),
+            ("album_artist", text("Fresh Artist")),
+            ("sort_album_artist", text("Fresh Artist")),
+            ("album_pid", num(ALBUM_ID)),
+            ("artist_pid", num(ARTIST_ID)),
+        ],
+    )];
+    let mut phone = Phone::new();
+    let (order, section) = phone.name("Fresh Artist");
+    phone.sql(&format!(
+        "INSERT INTO album_artist(album_artist_pid,album_artist,sort_album_artist,grouping_key,representative_item_pid,sync_id,sort_order,sort_order_section,name_order)
+            VALUES(91,'Fresh Artist','Fresh Artist',X'{}',5,{ARTIST_ID},{order},{section},{order});
+         INSERT INTO album(album_pid,album,sort_album,album_artist_pid,representative_item_pid,grouping_key,album_year,sync_id,album_type,feed_url)
+            VALUES(92,'Third','Third',91,5,X'{}',2004,{ALBUM_ID},1,'');
+         UPDATE album_artist SET representative_item_pid=1 WHERE album_artist_pid=20;
+         UPDATE album SET representative_item_pid=0 WHERE album_pid=13;
+         UPDATE item SET album_artist_pid=91,album_artist_order={order},album_artist_order_section={section},album_pid=92 WHERE item_pid=5;
+         UPDATE item_search SET search_album_artist={order} WHERE item_pid=5;",
+        gk_hex("Fresh Artist"),
+        gk_hex("Third")
+    ));
+    phone.revise_new(7, 91);
+    phone.revise_new(4, 92);
+    phone.revise(0, 5);
+    let after = world.after(&phone.finish());
+    let receipt = verify(&before, &after, &operation(&updates), ANCHOR_BEFORE).unwrap();
+    assert_simulated(&before, &after, &updates);
+    let outcomes: Vec<_> = receipt.updates[0]
+        .groups
+        .iter()
+        .map(|g| (g.class, g.outcome))
+        .collect();
+    assert_eq!(
+        outcomes,
+        [
+            ("album_artist", "created"),
+            ("album", "created"),
+            ("item_artist", "unchanged"),
+        ]
+    );
+    assert!(
+        receipt.updates[0]
+            .representatives
+            .iter()
+            .all(|r| r.class != "item_artist"),
+        "item_artist representative must stay untouched: {:?}",
+        receipt.updates[0].representatives
+    );
+    let ia_after = typed::unique(
+        table(&after, "item_artist").unwrap(),
+        "item_artist_pid",
+        int(12),
+    )
+    .unwrap();
+    assert_eq!(
+        typed::int(
+            table(&after, "item_artist").unwrap(),
+            ia_after,
+            "representative_item_pid"
+        )
+        .unwrap(),
+        2
+    );
+    let item_after = typed::unique(table(&after, "item").unwrap(), "item_pid", int(5)).unwrap();
+    assert_eq!(
+        typed::int(
+            table(&after, "item").unwrap(),
+            item_after,
+            "item_artist_pid"
+        )
+        .unwrap(),
+        12
+    );
+}
+
+/// The phone matched album artists to Apple Music artists right after a
+/// session that created single-name ones: Apple Music artist ID set, live
+/// revision moved above the session's block, a revision of type 1, Apple
+/// Music's image of the artist, and the hero revision at the highest live
+/// revision moved.
+#[test]
+fn album_artists_the_phone_matched_to_apple_music_are_absorbed() {
+    const IMAGE: &str = "https://example.invalid/artist.jpg";
+    let matched = |extra: &str| {
+        let world = World::new();
+        let before = world.before();
+        let updates = vec![update(
+            1001,
+            &[
+                ("artist", text("Target")),
+                ("sort_artist", text("Target")),
+                ("album", text("Album")),
+                ("sort_album", text("Album")),
+                ("album_artist", text("Fresh Artist")),
+                ("sort_album_artist", text("Fresh Artist")),
+                ("album_pid", num(ALBUM_ID)),
+                ("artist_pid", num(ARTIST_ID)),
+            ],
+        )];
+        let mut phone = Phone::new();
+        let (order, section) = phone.name("Fresh Artist");
+        phone.sql(&format!(
+            "INSERT INTO album_artist(album_artist_pid,album_artist,sort_album_artist,grouping_key,representative_item_pid,sync_id,sort_order,sort_order_section,name_order)
+                VALUES(91,'Fresh Artist','Fresh Artist',X'{}',1,{ARTIST_ID},{order},{section},{order});
+             INSERT INTO album(album_pid,album,sort_album,album_artist_pid,representative_item_pid,grouping_key,album_year,sync_id,album_type,feed_url)
+                VALUES(92,'Album','Album',91,1,X'{}',2000,{ALBUM_ID},1,'');
+             UPDATE album_artist SET representative_item_pid=2 WHERE album_artist_pid=20;
+             UPDATE item SET album_artist_pid=91,album_artist_order={order},album_artist_order_section={section},album_pid=92 WHERE item_pid=1;
+             UPDATE item_search SET search_album_artist={order} WHERE item_pid=1;",
+            gk_hex("Fresh Artist"),
+            gk_hex("Album")
+        ));
+        assert_eq!(phone.revise_new(7, 91), 18);
+        phone.revise_new(4, 92);
+        assert_eq!(phone.revise(0, 1), 20);
+        let mut sql = phone.finish();
+        sql += &format!(
+            "UPDATE album_artist SET store_id=4242 WHERE album_artist_pid=91;
+             UPDATE entity_revision SET revision=21 WHERE entity_pid=91 AND class=7 AND revision_type=0;
+             INSERT INTO entity_revision(revision,entity_pid,deleted,class,revision_type)VALUES(22,91,0,7,1);
+             INSERT INTO artwork(artwork_token,artwork_source_type,relative_path,artwork_type,artwork_variant_type)VALUES('{IMAGE}',500,'aa/0000000000000000000000000000000000000a',4,0);
+             INSERT INTO artwork_token(entity_pid,artwork_token,artwork_source_type,artwork_type,entity_type,artwork_variant_type)VALUES(91,'{IMAGE}',500,4,7,0);
+             INSERT INTO best_artwork_token(entity_pid,entity_type,artwork_type,available_artwork_token,fetchable_artwork_token,fetchable_artwork_source_type,artwork_variant_type)VALUES(91,7,4,'{IMAGE}','',0,0);
+             UPDATE album_artist SET store_id=77 WHERE album_artist_pid=21;
+             UPDATE entity_revision SET revision=23 WHERE entity_pid=21 AND class=7 AND revision_type=0;
+             UPDATE _MLDatabaseProperties SET value='23' WHERE key='MLArtistHeroImageImportDatabaseRevision';
+             {extra}"
+        );
+        let after = world.after(&sql);
+        verify(&before, &after, &operation(&updates), ANCHOR_BEFORE)
+    };
+    let receipt = matched("").unwrap();
+    assert_eq!(receipt.highest_revision(), 20);
+    assert_eq!(
+        receipt.artist_images,
+        [
+            ArtistImageImport {
+                album_artist_pid: 21,
+                apple_music_artist_id: AppleMusicArtistId::new(77).unwrap(),
+                revision: (11, 23),
+                image_revision: None,
+                image: None,
+            },
+            ArtistImageImport {
+                album_artist_pid: 91,
+                apple_music_artist_id: AppleMusicArtistId::new(4242).unwrap(),
+                revision: (18, 21),
+                image_revision: Some(22),
+                image: Some(IMAGE.into()),
+            },
+        ]
+    );
+    let json = serde_json::to_value(&receipt).unwrap();
+    assert_eq!(
+        json["artist_images"][0]["apple_music_artist_id"],
+        serde_json::json!("77")
+    );
+    assert_eq!(
+        json["artist_images"][1]["apple_music_artist_id"],
+        serde_json::json!("4242")
+    );
+    // The hero revision elsewhere, a name changed with the Apple Music artist
+    // ID, an image of another kind or a revision left in the block refuses.
+    for (extra, refusal) in [
+        (
+            "UPDATE _MLDatabaseProperties SET value='20' WHERE key='MLArtistHeroImageImportDatabaseRevision';",
+            "hero revision differs",
+        ),
+        // Not a match, so its moved revision leaves the hero revision
+        // unexplained.
+        (
+            "UPDATE album_artist SET album_artist='Other Name' WHERE album_artist_pid=21;",
+            "hero revision differs",
+        ),
+        // A negative store_id is not an Apple Music artist ID and must not be
+        // absorbed.
+        (
+            "UPDATE album_artist SET store_id=-77 WHERE album_artist_pid=21;",
+            "hero revision differs",
+        ),
+        (
+            "UPDATE artwork_token SET artwork_type=1 WHERE entity_pid=91;",
+            "not an Apple Music artist image",
+        ),
+        (
+            "UPDATE entity_revision SET revision=11 WHERE entity_pid=21 AND class=7 AND revision_type=0;",
+            "not above the session's block",
+        ),
+    ] {
+        let error = failure(matched(extra));
+        assert!(error.contains(refusal), "{extra}: {error}");
+    }
+}
+
+/// Two album artists created in one session take the block's first two
+/// numbers; matching the first moves it above the block, and the second
+/// still holds its own number.
+#[test]
+fn a_matched_album_artist_leaves_its_place_in_the_block_to_the_model() {
+    const SECOND_ARTIST_ID: i64 = 0x0ddb_a110_0000_0003;
+    const SECOND_ALBUM_ID: i64 = 0x0ddb_a110_0000_0004;
+    let world = World::new();
+    let before = world.before();
+    let full_set = |artist: &str, album: &str, album_artist: &str, album_id, artist_id| {
+        vec![
+            ("artist", text(artist)),
+            ("sort_artist", text(artist)),
+            ("album", text(album)),
+            ("sort_album", text(album)),
+            ("album_artist", text(album_artist)),
+            ("sort_album_artist", text(album_artist)),
+            ("album_pid", num(album_id)),
+            ("artist_pid", num(artist_id)),
+        ]
+    };
+    let updates = vec![
+        update(
+            1001,
+            &full_set("Target", "Album", "Fresh Artist", ALBUM_ID, ARTIST_ID),
+        ),
+        update(
+            1003,
+            &full_set(
+                "Other",
+                "Other",
+                "Second Artist",
+                SECOND_ALBUM_ID,
+                SECOND_ARTIST_ID,
+            ),
+        ),
+    ];
+    let mut phone = Phone::new();
+    let (fresh, fresh_section) = phone.name("Fresh Artist");
+    let (second, second_section) = phone.name("Second Artist");
+    phone.sql(&format!(
+        "INSERT INTO album_artist(album_artist_pid,album_artist,sort_album_artist,grouping_key,representative_item_pid,sync_id,sort_order,sort_order_section,name_order)
+            VALUES(91,'Fresh Artist','Fresh Artist',X'{}',1,{ARTIST_ID},{fresh},{fresh_section},{fresh}),
+                  (93,'Second Artist','Second Artist',X'{}',3,{SECOND_ARTIST_ID},{second},{second_section},{second});
+         INSERT INTO album(album_pid,album,sort_album,album_artist_pid,representative_item_pid,grouping_key,album_year,sync_id,album_type,feed_url)
+            VALUES(92,'Album','Album',91,1,X'{}',2000,{ALBUM_ID},1,''),
+                  (94,'Other','Other',93,3,X'{}',2002,{SECOND_ALBUM_ID},1,'');
+         UPDATE album_artist SET representative_item_pid=2 WHERE album_artist_pid=20;
+         UPDATE album_artist SET representative_item_pid=4 WHERE album_artist_pid=21;
+         UPDATE album SET representative_item_pid=4 WHERE album_pid=11;
+         UPDATE item SET album_artist_pid=91,album_artist_order={fresh},album_artist_order_section={fresh_section},album_pid=92 WHERE item_pid=1;
+         UPDATE item SET album_artist_pid=93,album_artist_order={second},album_artist_order_section={second_section},album_pid=94 WHERE item_pid=3;
+         UPDATE item_search SET search_album_artist={fresh} WHERE item_pid=1;
+         UPDATE item_search SET search_album_artist={second} WHERE item_pid=3;",
+        gk_hex("Fresh Artist"),
+        gk_hex("Second Artist"),
+        gk_hex("Album"),
+        gk_hex("Other")
+    ));
+    assert_eq!(phone.revise_new(7, 91), 18);
+    assert_eq!(phone.revise_new(7, 93), 19);
+    phone.revise_new(4, 92);
+    phone.revise_new(4, 94);
+    phone.revise(0, 1);
+    assert_eq!(phone.revise(0, 3), 23);
+    let mut sql = phone.finish();
+    sql += "UPDATE album_artist SET store_id=4242 WHERE album_artist_pid=91;
+         UPDATE entity_revision SET revision=24 WHERE entity_pid=91 AND class=7 AND revision_type=0;
+         UPDATE _MLDatabaseProperties SET value='24' WHERE key='MLArtistHeroImageImportDatabaseRevision';";
+    let after = world.after(&sql);
+    let receipt = verify(&before, &after, &operation(&updates), ANCHOR_BEFORE).unwrap();
+    assert_eq!(receipt.highest_revision(), 23);
+    assert_eq!(
+        receipt.artist_images,
+        [ArtistImageImport {
+            album_artist_pid: 91,
+            apple_music_artist_id: AppleMusicArtistId::new(4242).unwrap(),
+            revision: (18, 24),
+            image_revision: None,
+            image: None,
+        }]
+    );
+}
+
+#[test]
 fn unmodelled_phone_behaviour_is_refused() {
     let world = World::new();
     let before = world.before();

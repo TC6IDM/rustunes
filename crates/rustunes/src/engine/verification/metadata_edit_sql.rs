@@ -54,6 +54,14 @@
 //!   moved above the session's own block and its stats revision row gone
 //!   (seen after an insert batch killed mid-upload was compensated).
 //!
+//! * An album artist without an Apple Music artist ID may be matched to an
+//!   Apple Music artist meanwhile, as the phone does by itself for single
+//!   names: its Apple Music artist ID (`store_id`) is set, its live revision
+//!   moves above the session's own block, it may gain a revision of type 1
+//!   there and Apple Music's image of the artist, and the hero revision becomes the highest live revision moved
+//!   (`absorb_artist_images`; seen right after a session created such album
+//!   artists).
+//!
 //! Any other difference refuses; the caller keeps the full delta for review.
 use crate::{
     engine::recovery::retained::playback::{self, Window},
@@ -64,12 +72,15 @@ use crate::{
     },
 };
 use anyhow::{Context, Result, bail, ensure};
-use music_protocol::catalogue::{
-    metadata_edit::decode,
-    removal::{
-        StrayRows, absorb_stray_rows, covered_items, fill_phone_entries, moves_to_covered,
-        phone_entry_file_note,
+use music_protocol::{
+    catalogue::{
+        metadata_edit::decode,
+        removal::{
+            StrayRows, absorb_stray_rows, covered_items, fill_phone_entries, moves_to_covered,
+            phone_entry_file_note,
+        },
     },
+    media::artist_id::AppleMusicArtistId,
 };
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
@@ -80,6 +91,12 @@ const GENERATION: &str = "MLSyncClientGenerationID";
 const HERO: &str = "MLArtistHeroImageImportDatabaseRevision";
 const MAINTENANCE: &str = "MLMaintenanceTaskOperationDate";
 const ITEM_REVISION_CLASS: i64 = 0;
+/// `entity_type` of an album artist in `artwork_token` and `best_artwork_token`.
+const ALBUM_ARTIST_ENTITY: i64 = 7;
+/// `artwork_type` of an artist's own image.
+const ARTIST_IMAGE: i64 = 4;
+/// `artwork_source_type` of an image from Apple Music.
+const APPLE_MUSIC_IMAGE: i64 = 500;
 /// `entity_revision.deleted` of a deleted entity.
 const TOMBSTONE: i64 = 2;
 const SCHEMA: &str = "rustunes.metadata-edit-sql";
@@ -131,6 +148,9 @@ pub(crate) struct MetadataEditReceipt {
     property_changes: BTreeMap<&'static str, (String, String)>,
     recent_counter_resets: Vec<recent_counters::Reset>,
     keep_local_evaluations: Vec<KeepLocalEvaluation>,
+    /// Album artists the phone matched to Apple Music artists meanwhile.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    artist_images: Vec<ArtistImageImport>,
     /// Entries the phone added itself whose state the session filled in.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     filled_phone_entries: Vec<i64>,
@@ -156,6 +176,17 @@ pub(crate) struct KeepLocalEvaluation {
     album_pid: i64,
     revision: (i64, i64),
     removed_stats_revision: Option<i64>,
+}
+#[derive(Debug, PartialEq, Eq, Serialize)]
+pub(crate) struct ArtistImageImport {
+    album_artist_pid: i64,
+    apple_music_artist_id: AppleMusicArtistId,
+    /// The live revision before and after the match.
+    revision: (i64, i64),
+    /// The revision of type 1 the match added.
+    image_revision: Option<i64>,
+    /// The Apple Music image the match added, if any.
+    image: Option<String>,
 }
 impl MetadataEditReceipt {
     pub(crate) fn updated(&self) -> usize {
@@ -588,7 +619,12 @@ impl Model<'_> {
         for (i, column) in after.columns.iter().enumerate() {
             // The final representative of a row several updates join is the
             // lowest member; the whole-table comparison checks it at the end.
-            if column == "representative_item_pid" {
+            // A new album artist may be matched to an Apple Music artist right
+            // after the session; `absorb_artist_images` checks its Apple
+            // Music artist ID.
+            if column == "representative_item_pid"
+                || (class == Class::AlbumArtist && column == "store_id")
+            {
                 continue;
             }
             ensure!(
@@ -980,7 +1016,37 @@ impl Model<'_> {
                 after_revision(after, class.revision_class(), group).unwrap_or(i64::MAX),
             )
         });
-        for (class, group, update) in groups {
+        // Each class takes the next run of numbers. The artist image import
+        // may since have moved an album artist's revision above the session's
+        // block (`absorb_artist_images`), so the after state no longer shows
+        // its place: a group whose after revision lies in its class's run
+        // keeps that number, and the others fill the rest in sorted order.
+        let mut ordered = Vec::with_capacity(groups.len());
+        let mut start = self.counter + 1;
+        for bucket in groups.chunk_by(|a, b| rank(a.0, genre_first) == rank(b.0, genre_first)) {
+            let slots = start..start + bucket.len() as i64;
+            let mut pinned = BTreeMap::new();
+            let mut rest = Vec::new();
+            for &group in bucket {
+                match after_revision(after, group.0.revision_class(), group.1) {
+                    Some(n) if slots.contains(&n) => {
+                        pinned.insert(n, group);
+                    }
+                    _ => rest.push(group),
+                }
+            }
+            let mut rest = rest.into_iter();
+            for slot in slots {
+                ordered.push(
+                    pinned
+                        .remove(&slot)
+                        .or_else(|| rest.next())
+                        .context("session revision slots")?,
+                );
+            }
+            start += bucket.len() as i64;
+        }
+        for (class, group, update) in ordered {
             let new_entity = self.created.contains(&(class, group));
             let revision = self.allocate(class.revision_class(), group, new_entity)?;
             self.receipts[update].revisions.push(NewRevision {
@@ -1308,11 +1374,19 @@ fn model_session(
         highest > base_revision,
         "metadata edit allocated no revision"
     );
+    let artist_images = absorb_artist_images(after, &mut model.expected, highest)?;
+    // The artist image import leaves its revision at the highest live
+    // revision it moved.
+    let hero = artist_images
+        .iter()
+        .map(|i| i.revision.1)
+        .max()
+        .unwrap_or(highest);
     let anchor = i64::from(base_anchor) + 1;
     ensure!(
         decimal(property(after, ANCHOR)?, false)? == anchor
             && decimal(property(after, LAST_SYNCED)?, false)? == highest
-            && decimal(property(after, HERO)?, false)? == highest,
+            && decimal(property(after, HERO)?, false)? == hero,
         "metadata edit anchor, last-synced or hero revision differs from the model"
     );
     let generation = decimal(property(after, GENERATION)?, true)?;
@@ -1416,6 +1490,7 @@ fn model_session(
         property_changes,
         recent_counter_resets: resets,
         keep_local_evaluations,
+        artist_images,
         filled_phone_entries,
         covered_representatives,
         stray_rows,
@@ -1504,6 +1579,199 @@ fn evaluate_albums(
         });
     }
     Ok(evaluated)
+}
+
+/// Album artists the phone matched to Apple Music artists meanwhile, as it
+/// does by itself for single names (seen right after a session created such
+/// album artists, while the run's capture was being taken). Each had no
+/// Apple Music artist ID (`store_id` 0) and differs in nothing but a nonzero
+/// one; its live revision moves above `highest` (the session's own block);
+/// it may gain one revision of type 1 there, and one Apple Music image: an
+/// `artwork_token` row (album artist, artist image, Apple Music source, an
+/// https URL as token), the `best_artwork_token` row naming it and its
+/// `artwork` row unless that image is already stored. Every revision is
+/// shared with no other match.
+fn absorb_artist_images(
+    after: &Tables,
+    expected: &mut Tables,
+    highest: i64,
+) -> Result<Vec<ArtistImageImport>> {
+    let class = Class::AlbumArtist;
+    let artists = table(expected, class.table())?;
+    let observed = table(after, class.table())?;
+    let key = artists.column(class.key())?;
+    let store = artists.column("store_id")?;
+    let mut matched = Vec::new();
+    for (row, n) in &artists.rows {
+        if *n != 1 || row[store] != int(0) || observed.rows.contains_key(row) {
+            continue;
+        }
+        let pid = row[key].integer()?;
+        let Ok(now) = typed::unique(observed, class.key(), int(pid)) else {
+            continue;
+        };
+        let mut desired = row.clone();
+        desired[store] = now[store].clone();
+        let apple_music_artist_id = match now[store] {
+            Cell::Integer(id) => u64::try_from(id).ok().and_then(AppleMusicArtistId::new),
+            _ => None,
+        };
+        if let Some(apple_music_artist_id) = apple_music_artist_id
+            && &desired == now
+        {
+            matched.push((row.clone(), desired, pid, apple_music_artist_id));
+        }
+    }
+    if matched.is_empty() {
+        return Ok(Vec::new());
+    }
+    let revisions = table(expected, "entity_revision")?.clone();
+    let after_revisions = table(after, "entity_revision")?;
+    let (number, entity, kind, revision_class) = (
+        revisions.column("revision")?,
+        revisions.column("entity_pid")?,
+        revisions.column("revision_type")?,
+        revisions.column("class")?,
+    );
+    let own = |t: &Table, pid: i64, type_: i64| -> Vec<Row> {
+        t.rows
+            .keys()
+            .filter(|r| {
+                r[entity] == int(pid)
+                    && r[revision_class] == int(class.revision_class())
+                    && r[kind] == int(type_)
+            })
+            .cloned()
+            .collect()
+    };
+    let new_rows = |expected: &Tables, name: &str, pid: i64| -> Result<Vec<Row>> {
+        let (now, known) = (table(after, name)?, table(expected, name)?);
+        let (entity, entity_type) = (now.column("entity_pid")?, now.column("entity_type")?);
+        Ok(now
+            .rows
+            .keys()
+            .filter(|r| {
+                r[entity] == int(pid)
+                    && r[entity_type] == int(ALBUM_ARTIST_ENTITY)
+                    && !known.rows.contains_key(*r)
+            })
+            .cloned()
+            .collect())
+    };
+    let mut numbers = BTreeSet::new();
+    let mut imports = Vec::new();
+    for (row, desired, pid, apple_music_artist_id) in matched {
+        let (live, moved) = match (
+            own(&revisions, pid, 0).as_slice(),
+            own(after_revisions, pid, 0).as_slice(),
+        ) {
+            ([live], [moved]) => (live.clone(), moved.clone()),
+            _ => bail!("matched album artist {pid} has no single live revision"),
+        };
+        let now = moved[number].integer()?;
+        let mut renumbered = live.clone();
+        renumbered[number] = moved[number].clone();
+        ensure!(
+            renumbered == moved && now > highest && numbers.insert(now),
+            "matched album artist {pid} revision {now} is not above the session's block"
+        );
+        typed::replace(expected, class.table(), &row, desired)?;
+        typed::replace(expected, "entity_revision", &live, moved)?;
+        let image_revision = match own(after_revisions, pid, 1)
+            .into_iter()
+            .filter(|r| !revisions.rows.contains_key(r))
+            .collect::<Vec<_>>()
+            .as_slice()
+        {
+            [] => None,
+            [added] => {
+                let n = added[number].integer()?;
+                let mut expected_row = live.clone();
+                expected_row[number] = added[number].clone();
+                expected_row[kind] = int(1);
+                ensure!(
+                    *added == expected_row && n > highest && numbers.insert(n),
+                    "matched album artist {pid} image revision {n} is not above the session's block"
+                );
+                for gone in own(&revisions, pid, 1) {
+                    if !after_revisions.rows.contains_key(&gone) {
+                        expected
+                            .get_mut("entity_revision")
+                            .context("revisions absent")?
+                            .rows
+                            .remove(&gone);
+                    }
+                }
+                expected
+                    .get_mut("entity_revision")
+                    .context("revisions absent")?
+                    .rows
+                    .insert(added.clone(), 1);
+                Some(n)
+            }
+            _ => bail!("matched album artist {pid} gained several image revisions"),
+        };
+        let image = match new_rows(expected, "artwork_token", pid)?.as_slice() {
+            [] => None,
+            [token_row] => {
+                let tokens = table(after, "artwork_token")?;
+                let token = tokens.at(token_row, "artwork_token")?.text()?.to_owned();
+                ensure!(
+                    typed::int(tokens, token_row, "artwork_type")? == ARTIST_IMAGE
+                        && typed::int(tokens, token_row, "artwork_source_type")?
+                            == APPLE_MUSIC_IMAGE
+                        && token.starts_with("https://"),
+                    "matched album artist {pid} gained an image that is not an Apple Music artist image"
+                );
+                let best = table(after, "best_artwork_token")?;
+                let best_rows = new_rows(expected, "best_artwork_token", pid)?;
+                ensure!(
+                    matches!(best_rows.as_slice(), [b]
+                        if typed::int(best, b, "artwork_type")? == ARTIST_IMAGE
+                            && *best.at(b, "available_artwork_token")? == text(&token)),
+                    "matched album artist {pid} image has no single best artwork row naming it"
+                );
+                let stored = table(after, "artwork")?;
+                let stored_rows: Vec<Row> = stored
+                    .rows
+                    .keys()
+                    .filter(|r| stored.at(r, "artwork_token").ok() == Some(&text(&token)))
+                    .cloned()
+                    .collect();
+                let [stored_row] = stored_rows.as_slice() else {
+                    bail!("matched album artist {pid} image is not stored once");
+                };
+                ensure!(
+                    typed::int(stored, stored_row, "artwork_source_type")? == APPLE_MUSIC_IMAGE
+                        && typed::int(stored, stored_row, "artwork_type")? == ARTIST_IMAGE,
+                    "matched album artist {pid} image is stored as another kind"
+                );
+                for (name, row) in [
+                    ("artwork_token", token_row.clone()),
+                    ("best_artwork_token", best_rows[0].clone()),
+                    ("artwork", stored_row.clone()),
+                ] {
+                    let t = expected.get_mut(name).context("artwork table absent")?;
+                    if name != "artwork" || !t.rows.contains_key(&row) {
+                        ensure!(
+                            t.rows.insert(row, 1).is_none(),
+                            "matched album artist {pid} image row exists"
+                        );
+                    }
+                }
+                Some(token)
+            }
+            _ => bail!("matched album artist {pid} gained several images"),
+        };
+        imports.push(ArtistImageImport {
+            album_artist_pid: pid,
+            apple_music_artist_id,
+            revision: (live[number].integer()?, now),
+            image_revision,
+            image,
+        });
+    }
+    Ok(imports)
 }
 
 #[cfg(test)]

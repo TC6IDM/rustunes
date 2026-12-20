@@ -948,9 +948,12 @@ impl<'a> Session<'a> {
                 "album artist already is {:?}; changing only an album artist's sort name is unsupported",
                 full.text
             );
+            // A member its artist group does not represent may move when its
+            // artist text stays: the phone moves it to the new album artist
+            // and album and leaves the artist group as it is (seen on iOS 27).
             ensure!(
-                current_artist.rep == item.pid,
-                "the track is not the stored representative of its artist group; an album artist change needs a multi-session sequence"
+                current_artist.rep == item.pid || artist.0 == current_artist.name,
+                "the track is not the stored representative of its artist group, and its artist changes too; an album artist change needs a multi-session sequence"
             );
             ensure!(
                 current_aa.rep == item.pid,
