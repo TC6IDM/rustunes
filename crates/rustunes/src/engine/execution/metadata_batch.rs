@@ -595,9 +595,19 @@ pub(crate) fn source_updates(
             continue;
         }
         let fingerprint = music_protocol::media::fingerprint::read(&path)?;
-        let desired = crate::engine::planning::additive::ProjectedFields::from_source(
-            &music_protocol::media::metadata::read(&path)?,
-        )?;
+        // The artist fields the plan chose with the album; the whole file's
+        // hash below binds the tags they came from.
+        let credits =
+            row.projected
+                .as_ref()
+                .map(|planned| music_protocol::media::credits::Credits {
+                    artist: planned.artist.clone(),
+                    sort_artist: None,
+                    album_artist: planned.album_artist.clone(),
+                    sort_album_artist: None,
+                });
+        let tags = crate::engine::planning::source_collection::read_alac(&path, credits.as_ref())?;
+        let desired = crate::engine::planning::additive::ProjectedFields::from_source(&tags)?;
         let full: String = fingerprint
             .full_file_sha256
             .iter()
@@ -667,8 +677,9 @@ fn mpeg_update(
     })
 }
 
-/// At most this many sessions per sync; each moves at least one field.
-const MAX_SESSIONS: usize = 256;
+/// At most this many sessions per sync; each moves at least one field. The
+/// planner schedules against the same bound, so what it keeps can be sent.
+pub(crate) const MAX_SESSIONS: usize = 256;
 
 /// The edit requests that remain for `updates` against one capture: each
 /// track must still hold its source's audio, and group names are spelled as

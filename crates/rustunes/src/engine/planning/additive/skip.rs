@@ -9,7 +9,7 @@
 //! state or groups other sources share stay Conflicts, which hold the whole
 //! run.
 
-use super::{Decision, SourceDecision};
+use super::{Decision, SkipCause, SourceDecision};
 use crate::engine::execution::flac_to_alac;
 
 /// The refusals that leave their source out.
@@ -52,9 +52,18 @@ pub(super) fn leave_out(rows: &mut [SourceDecision]) {
                 code,
                 reason,
                 message: message.clone(),
+                cause: SkipCause::Source,
             };
         }
     }
+}
+
+/// The plain reason of an Update the phone's group rules leave waiting
+/// (`SkipCause::GroupRules`).
+pub(crate) fn group_rules_reason() -> String {
+    format!(
+        "its artist or album changed, and the phone can't change that for this song in place, so it keeps the old one. {REPLACE}"
+    )
 }
 
 const REPLACE: &str = "`rustunes sync --replace-changed` replaces the track (its play counts, ratings and playlist places are lost).";

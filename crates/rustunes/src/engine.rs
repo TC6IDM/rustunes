@@ -3,6 +3,7 @@
 //! types continue to control device writes and verified completion.
 use anyhow::{Result, ensure};
 use std::{
+    collections::BTreeMap,
     future::Future,
     path::{Path, PathBuf},
     sync::{
@@ -48,6 +49,7 @@ pub use execution::replace::{
     Kind as ReplaceKind, Outcome as ReplaceOutcome, Preview as ReplacePreview,
     Removal as ReplaceRemoval, Request as ReplaceRequest,
 };
+pub use planning::artists::{AlbumArtistMode, Settings as ArtistSettings};
 pub use planning::change::{
     Action as ChangeAction, ChangePlan, Pinned as ChangePins, Planned as ChangePlanned,
     Request as ChangePlanRequest,
@@ -59,6 +61,10 @@ pub use planning::metadata_intent::{
 pub use planning::{ArtistIds, PlanOptions, PlanRequest, PlanResult};
 pub use verification::VerificationRequest;
 
+/// Reads the artist settings a run sends with, the first time a plan needs
+/// them; the engine then keeps them for the rest of the run.
+pub type ArtistSettingsLoader = fn() -> Result<ArtistSettings>;
+
 /// Explicit execution dependencies. `None` retains each operation's existing
 /// phase deadline; a supplied deadline may only shorten those bounds.
 #[derive(Clone)]
@@ -66,6 +72,10 @@ pub struct Config {
     pub device: DeviceConfig,
     pub deadline: Option<Instant>,
     pub cancelled: Arc<AtomicBool>,
+    /// Where the run's artist settings come from. They are read only when a
+    /// plan needs them, so a setting that cannot be used stops only the
+    /// commands that send artists.
+    pub artists: ArtistSettingsLoader,
 }
 
 type Observer = Arc<dyn for<'a> Fn(Event<'a>) -> Result<()> + Send + Sync>;
@@ -107,6 +117,12 @@ pub(crate) fn warn(event: Event<'_>, fallback: impl FnOnce() -> String) {
 pub struct Engine {
     config: Config,
     observer: Observer,
+    /// The artist settings, once read (`Config::artists`).
+    artists: Arc<std::sync::OnceLock<ArtistSettings>>,
+    /// Precomputed full-library credits carried into a narrowed adding sync
+    /// (changed-audio replacement), so replaced tracks keep their album's
+    /// shared album artist.
+    assigned_credits: Option<Arc<BTreeMap<String, planning::artists::Assigned>>>,
 }
 
 impl Engine {
@@ -117,7 +133,68 @@ impl Engine {
         Self {
             config,
             observer: Arc::new(observer),
+            artists: Arc::default(),
+            assigned_credits: None,
         }
+    }
+    /// Pre-populate the artist settings already read for this run, so
+    /// [`Self::artist_settings`] does not read `config.json` a second time.
+    pub fn with_artist_settings(self, settings: ArtistSettings) -> Self {
+        if self.artists.set(settings).is_ok()
+            && let Some(settings) = self.artists.get()
+        {
+            tracing::info!(
+                album_artist = settings.album_artist.as_str(),
+                separator = ?settings.separator,
+                "artist settings"
+            );
+        }
+        self
+    }
+    /// How this run sends artists: read once, then the same for the whole
+    /// run, every pass of a sync included.
+    pub(crate) fn artist_settings(&self) -> Result<ArtistSettings> {
+        if let Some(settings) = self.artists.get() {
+            return Ok(settings.clone());
+        }
+        let loaded = (self.config.artists)()?;
+        let settings = self.artists.get_or_init(|| loaded);
+        tracing::info!(
+            album_artist = settings.album_artist.as_str(),
+            separator = ?settings.separator,
+            "artist settings"
+        );
+        Ok(settings.clone())
+    }
+    /// A clone of this engine carrying precomputed full-library credits for a
+    /// narrowed selection (`replace::adding_context`).
+    pub(crate) fn with_assigned_credits(
+        &self,
+        credits: BTreeMap<String, planning::artists::Assigned>,
+    ) -> Self {
+        Self {
+            assigned_credits: Some(Arc::new(credits)),
+            ..self.clone()
+        }
+    }
+    pub(crate) fn assigned_credits(
+        &self,
+    ) -> Option<&BTreeMap<String, planning::artists::Assigned>> {
+        self.assigned_credits.as_deref()
+    }
+    /// Credit `sources` under this run's artist settings, applying carried
+    /// full-library credits when set (`with_assigned_credits`).
+    pub(crate) fn assign_credits(
+        &self,
+        sources: &mut planning::source_collection::SourceCollection,
+        phone: Option<&music_protocol::catalogue::sqlite::Catalog>,
+    ) -> Result<()> {
+        let settings = self.artist_settings()?;
+        match self.assigned_credits() {
+            Some(assigned) => sources.apply_assigned_credits(&settings, assigned),
+            None => sources.assign_credits(&settings, phone),
+        }
+        Ok(())
     }
     pub fn quiet(config: Config) -> Self {
         Self::new(config, |_| Ok(()))
@@ -273,6 +350,25 @@ impl Engine {
             )
             .await
     }
+    /// This engine with an observer that leaves out the plan, apply and sync
+    /// reports and a held sync's refusal: for a pass whose results the run
+    /// reports as its own (`sync::send_album_covers`).
+    pub(crate) fn without_reports(&self) -> Self {
+        let observer = Arc::clone(&self.observer);
+        Self {
+            config: self.config.clone(),
+            observer: Arc::new(move |event| match event {
+                Event::PlanSaved(_)
+                | Event::PlanReady(_)
+                | Event::ApplyFinished(_)
+                | Event::SyncBlocked(_)
+                | Event::SyncFinished(_) => Ok(()),
+                event => observer(event),
+            }),
+            artists: Arc::clone(&self.artists),
+            assigned_credits: self.assigned_credits.clone(),
+        }
+    }
     /// Install this observer for synchronous work, including an explicitly
     /// cloned engine moved into a blocking task. The guard restores outer scope.
     pub(crate) fn with_observer<T>(&self, work: impl FnOnce() -> T) -> T {
@@ -362,15 +458,39 @@ pub struct SyncResult {
     /// Tracks the removal before the sync left it, which it removed
     /// (`SyncRequest::removals`).
     pub removed: usize,
+    /// Its verified metadata updates moved a track whose cover can go to
+    /// its album again into another album, which may show no cover until
+    /// one is sent.
+    pub regrouped_albums: bool,
+    /// Albums its edits moved tracks into may still show no cover: the next
+    /// sync sends their covers.
+    pub album_covers_waiting: bool,
 }
 impl SyncResult {
     pub fn ready(&self) -> bool {
         self.outcome != SyncOutcome::Blocked
     }
-    /// Whether every source the plan kept was sent: none was dropped while
-    /// it was being sent.
+    /// Whether everything the run set out to send was sent: no source the
+    /// plan kept was dropped while it was being sent, and no album cover was
+    /// left for the next sync.
     pub fn sent_all(&self) -> bool {
-        !self.skipped.iter().any(|s| s.stage == SkipStage::Send)
+        !self.album_covers_waiting && !self.skipped.iter().any(|s| s.stage == SkipStage::Send)
+    }
+    /// Take in a later pass of the same run: what it sent adds to this
+    /// pass's, and the sources it left out join this pass's. The outcome,
+    /// and the unmanaged covers counted on the phone, stay this pass's.
+    pub(crate) fn absorb(&mut self, later: SyncResult) {
+        self.managed_covers_verified += later.managed_covers_verified;
+        self.metadata_updates_verified += later.metadata_updates_verified;
+        self.covers_left_out += later.covers_left_out;
+        self.removed += later.removed;
+        self.regrouped_albums |= later.regrouped_albums;
+        self.album_covers_waiting |= later.album_covers_waiting;
+        for skipped in later.skipped {
+            if !self.skipped.iter().any(|s| s.path == skipped.path) {
+                self.skipped.push(skipped);
+            }
+        }
     }
     pub(crate) fn new(
         outcome: SyncOutcome,
@@ -391,6 +511,8 @@ impl SyncResult {
             covers_left_out: 0,
             skipped: Vec::new(),
             removed: 0,
+            regrouped_albums: false,
+            album_covers_waiting: false,
         }
     }
 }
@@ -427,6 +549,7 @@ impl Skipped {
                     code,
                     reason,
                     message,
+                    ..
                 } => Some(Self {
                     path: row.relative_path.clone(),
                     code,
@@ -463,7 +586,13 @@ pub(crate) fn test_engine() -> Engine {
         device: DeviceConfig::default(),
         deadline: None,
         cancelled: Arc::new(AtomicBool::new(false)),
+        artists: default_artist_settings,
     })
+}
+/// The artist settings of a test run: the defaults.
+#[cfg(test)]
+pub(crate) fn default_artist_settings() -> Result<ArtistSettings> {
+    Ok(ArtistSettings::default())
 }
 /// A test engine whose USB connections go to `socket`, where nothing
 /// listens: a run that reaches for the phone fails there, whatever phone is
@@ -474,6 +603,7 @@ pub(crate) fn offline_test_engine(socket: &Path) -> Engine {
         device: DeviceConfig::new(None, Some(socket.as_os_str().to_owned())).unwrap(),
         deadline: None,
         cancelled: Arc::new(AtomicBool::new(false)),
+        artists: default_artist_settings,
     })
 }
 #[cfg(test)]

@@ -65,7 +65,7 @@ use music_protocol::catalogue::insert_verification::{self, ExpectedInsert, Expec
 use music_protocol::catalogue::mutation;
 use music_protocol::media::artwork::{self, Cover};
 use music_protocol::media::fingerprint::{SourceFingerprint, TransferredSource};
-use music_protocol::media::metadata::{self, Metadata};
+use music_protocol::media::metadata::Metadata;
 use music_protocol::protocol::session::{self, Session};
 use music_protocol::protocol::transfer::{MAX_AUDIO, MAX_SESSION_OPS, Transfer};
 
@@ -142,21 +142,34 @@ impl Audio {
             }
         }
     }
-    /// Read `path` again as the source a batch target recorded.
-    fn reread(path: &Path, sent: &TransferredSource) -> Result<Self> {
+    /// The artist fields chosen for the member with its album.
+    fn credits(&self) -> Option<&music_protocol::media::credits::Credits> {
+        match self {
+            Self::Alac { metadata, .. } => metadata.credits(),
+            Self::Mpeg(source) => source.source().credits.as_ref(),
+        }
+    }
+    /// Read `path` again as the source a batch target recorded, with the
+    /// credits the batch's input recorded for it.
+    fn reread(
+        path: &Path,
+        sent: &TransferredSource,
+        credits: Option<&music_protocol::media::credits::Credits>,
+    ) -> Result<Self> {
         if sent.is_alac() {
             let fingerprint = music_protocol::media::fingerprint::read(path)?;
             ensure!(
                 fingerprint.full_file_sha256 == sent.full_file_sha256,
                 "it changed since the batch was sent"
             );
+            let metadata = crate::engine::planning::source_collection::read_alac(path, credits)?;
             return Ok(Self::Alac {
                 fingerprint,
-                metadata: metadata::read(path)?,
+                metadata,
             });
         }
-        let source =
-            PreparedSource::read_expected(path, &music_protocol::media::mpeg::read(path)?)?;
+        let read = crate::engine::planning::source_collection::read_other(path, credits)?;
+        let source = PreparedSource::read_expected(path, &read)?;
         ensure!(
             source.identity() == sent,
             "it changed since the batch was sent"
@@ -249,7 +262,10 @@ pub(crate) fn members(
                 // to these bytes before anything is sent.
                 let (audio, cover) = match (alac, mpeg) {
                     (Some(source), _) if batch_size > 1 => {
-                        let metadata = metadata::read(&path)?;
+                        let metadata = crate::engine::planning::source_collection::reread_alac(
+                            &path,
+                            &source.metadata,
+                        )?;
                         let art = artwork::read(&path)?;
                         ensure!(
                             metadata == source.metadata
@@ -547,6 +563,18 @@ pub(crate) async fn run(
             "file_bytes":t.file_bytes,"file_sha256":t.file_sha256.map(|h| hex(&h)),
             "binding":t.binding.map(|(id,version)| json!({"id":id.as_i64(),"version":version})),
         })).collect::<Vec<_>>());
+    }
+    // The artist fields each member was sent with, which a later run reads
+    // its file again with (`settle`).
+    for (record, member) in input["members"]
+        .as_array_mut()
+        .context("batch input members")?
+        .iter_mut()
+        .zip(members)
+    {
+        if let Some(credits) = member.audio.credits() {
+            record["credits"] = serde_json::to_value(credits)?;
+        }
     }
     let input = serde_json::to_vec_pretty(&input)?;
     durable_write(evidence, "input.json", &input)?;
@@ -1439,9 +1467,18 @@ pub(crate) async fn compensate(
     .await
 }
 
-/// Each member's source path, album and artist, as the batch's retained input
-/// holds them.
-fn retained_members(batch: &InsertBatchRecord) -> Result<Vec<(PathBuf, u64, u64)>> {
+/// A batch member as the batch's retained input holds it.
+struct RetainedMember {
+    source_path: PathBuf,
+    album: u64,
+    artist: u64,
+    /// The artist fields it was sent with; a batch sent before credits were
+    /// recorded has none.
+    credits: Option<music_protocol::media::credits::Credits>,
+}
+
+/// Each member of `batch`, as its retained input holds them.
+fn retained_members(batch: &InsertBatchRecord) -> Result<Vec<RetainedMember>> {
     let input = std::fs::read(batch.evidence.join("input.json"))?;
     ensure!(
         sha(&input) == batch.input_receipt,
@@ -1458,14 +1495,19 @@ fn retained_members(batch: &InsertBatchRecord) -> Result<Vec<(PathBuf, u64, u64)
         .context("batch input has no members")?
         .iter()
         .map(|m| {
-            Ok((
-                m["source_path"]
+            Ok(RetainedMember {
+                source_path: m["source_path"]
                     .as_str()
                     .map(PathBuf::from)
                     .context("batch member has no source path")?,
-                id(m, "album")?,
-                id(m, "artist")?,
-            ))
+                album: id(m, "album")?,
+                artist: id(m, "artist")?,
+                credits: m
+                    .get("credits")
+                    .map(|c| serde_json::from_value(c.clone()))
+                    .transpose()
+                    .context("batch member credits")?,
+            })
         })
         .collect::<Result<Vec<_>>>()?;
     ensure!(
@@ -1561,9 +1603,9 @@ pub(crate) async fn resume(
 /// Remove the conversions of a batch an earlier run prepared and never sent,
 /// now cancelled, with what that run converted ahead once it has ended.
 pub(crate) fn remove_unsent_conversions(batch: &InsertBatchRecord) -> Result<()> {
-    for ((path, ..), target) in retained_members(batch)?.iter().zip(&batch.targets) {
+    for (member, target) in retained_members(batch)?.iter().zip(&batch.targets) {
         if target.target.conversion.is_some() {
-            flac_to_alac::remove_left(path)?;
+            flac_to_alac::remove_left(&member.source_path)?;
         }
     }
     Ok(())
@@ -1584,7 +1626,8 @@ pub(crate) async fn settle(
     let mut paths = Vec::with_capacity(members.len());
     let mut gone = Vec::new();
     let mut reconverted = None;
-    for ((path, ..), target) in members.iter().zip(&batch.targets) {
+    for (member, target) in members.iter().zip(&batch.targets) {
+        let (path, credits) = (&member.source_path, &member.credits);
         let sent = &target.target.content.source;
         let path = match &target.target.conversion {
             // A reboot empties the temporary directory.
@@ -1594,33 +1637,36 @@ pub(crate) async fn settle(
                     Some(directory) => directory,
                     None => reconverted.insert(flac_to_alac::Directory::create()?),
                 };
-                flac_to_alac::reconvert(conversion, sent, directory).with_context(|| {
-                    format!(
-                        "the conversion {} of batch {} is gone and cannot be made again",
-                        path.display(),
-                        batch.id.as_i64()
-                    )
-                })?
+                flac_to_alac::reconvert(conversion, sent, credits.as_ref(), directory)
+                    .with_context(|| {
+                        format!(
+                            "the conversion {} of batch {} is gone and cannot be made again",
+                            path.display(),
+                            batch.id.as_i64()
+                        )
+                    })?
             }
             _ => path.clone(),
         };
-        sources.push(Audio::reread(&path, sent).with_context(|| {
-            format!(
-                "source {} of batch {} cannot be observed; restore it to observe the batch",
-                path.display(),
-                batch.id.as_i64()
-            )
-        })?);
+        sources.push(
+            Audio::reread(&path, sent, credits.as_ref()).with_context(|| {
+                format!(
+                    "source {} of batch {} cannot be observed; restore it to observe the batch",
+                    path.display(),
+                    batch.id.as_i64()
+                )
+            })?,
+        );
         paths.push(path);
     }
     let planned = sources
         .iter()
         .zip(&members)
-        .map(|(source, (_, album, artist))| {
+        .map(|(source, member)| {
             Ok(Planned {
                 source: source.expected()?,
-                album: *album,
-                artist: *artist,
+                album: member.album,
+                artist: member.artist,
             })
         })
         .collect::<Result<Vec<_>>>()?;

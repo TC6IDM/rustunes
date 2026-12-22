@@ -131,7 +131,10 @@ pub(super) fn describe(
                         Ok(music_protocol::media::fingerprint::read(&desired_path)?
                             == source.fingerprint
                             && ProjectedFields::from_source(
-                                &music_protocol::media::metadata::read(&desired_path)?,
+                                &crate::engine::planning::source_collection::reread_alac(
+                                    &desired_path,
+                                    &source.metadata,
+                                )?,
                             )? == *desired)
                     },
                 );
@@ -189,9 +192,12 @@ pub(super) fn describe(
             crate::engine::planning::source_reads::fingerprint(
                 &collection.base_directory.join(&source.relative_path)
             )? == source.fingerprint
-                && ProjectedFields::from_source(&music_protocol::media::metadata::read(
-                    &collection.base_directory.join(&source.relative_path)
-                )?)? == *desired,
+                && ProjectedFields::from_source(
+                    &crate::engine::planning::source_collection::reread_alac(
+                        &collection.base_directory.join(&source.relative_path),
+                        &source.metadata,
+                    )?
+                )? == *desired,
             "desired source changed before replacement proposal publication"
         );
         context.control.check()
@@ -385,9 +391,12 @@ fn batch_association(
         );
         ensure!(
             music_protocol::media::fingerprint::read(&desired_path)? == source.fingerprint
-                && ProjectedFields::from_source(&music_protocol::media::metadata::read(
-                    &desired_path
-                )?)? == *desired,
+                && ProjectedFields::from_source(
+                    &crate::engine::planning::source_collection::reread_alac(
+                        &desired_path,
+                        &source.metadata,
+                    )?
+                )? == *desired,
             "desired source changed before replacement proposal publication"
         );
         context.control.check()?;
@@ -577,9 +586,12 @@ fn checked(
         context.recheck()?;
         ensure!(
             music_protocol::media::fingerprint::read(&desired_path)? == source.fingerprint
-                && ProjectedFields::from_source(&music_protocol::media::metadata::read(
-                    &desired_path
-                )?)? == *desired,
+                && ProjectedFields::from_source(
+                    &crate::engine::planning::source_collection::reread_alac(
+                        &desired_path,
+                        &source.metadata,
+                    )?
+                )? == *desired,
             "desired source changed before replacement proposal publication"
         );
         if available {
@@ -701,8 +713,10 @@ pub(super) fn describe_mpeg(
                                 sent != identity.audio.sha256,
                                 catalog,
                                 || {
-                                    Ok(music_protocol::media::mpeg::read(&desired_path)?
-                                        == source.source)
+                                    Ok(crate::engine::planning::source_collection::reread_other(
+                                        &desired_path,
+                                        &source.source,
+                                    )? == source.source)
                                 },
                             )
                         }
@@ -810,7 +824,10 @@ fn mpeg_batch_association(
                 "audio_sha256":hex(&conversion.source_audio),"ffmpeg":conversion.ffmpeg});
         }
         ensure!(
-            music_protocol::media::mpeg::read(&desired_path)? == source.source,
+            crate::engine::planning::source_collection::reread_other(
+                &desired_path,
+                &source.source
+            )? == source.source,
             "desired source changed before replacement proposal publication"
         );
         context.control.check()?;

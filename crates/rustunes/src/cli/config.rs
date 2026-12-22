@@ -1,11 +1,13 @@
 //! This host's settings: the library directory `sync` mirrors and `push` and
-//! `pull` default to, whether new FLACs are sent as ALAC, and whether album
-//! artists are linked to Apple Music. They live in
+//! `pull` default to, whether new FLACs are sent as ALAC, whether album
+//! artists are linked to Apple Music, where album artists come from, and the
+//! text placed between artists. They live in
 //! `XDG_CONFIG_HOME/rustunes/config.json` (`~/.config/rustunes/config.json`):
 //!
 //! ```json
 //! {"library": "/music", "convert_flac": true, "link_artists": true,
-//!  "store_country": "de", "artist_links": {"Some Artist": "123", "Other": "none"}}
+//!  "store_country": "de", "artist_links": {"Some Artist": "123", "Other": "none"},
+//!  "album_artist": "tags", "artist_separator": " & "}
 //! ```
 //!
 //! A setting that is absent has its default. Keys this version does not know
@@ -20,11 +22,12 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::engine::planning::artist_links::{self, AppleMusicArtistId, Override};
+use crate::engine::planning::artists::{self, AlbumArtistMode};
 
 #[derive(Default, Deserialize, Serialize)]
 pub(super) struct Settings {
@@ -42,6 +45,13 @@ pub(super) struct Settings {
     /// Album artist name to an Apple Music artist ID, or `"none"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     artist_links: Option<Value>,
+    /// `shared` or `tags`, as written; absent means `shared`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    album_artist: Option<Value>,
+    /// The separator text, as written; absent means
+    /// `artists::DEFAULT_SEPARATOR`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    artist_separator: Option<Value>,
     #[serde(flatten)]
     other: Map<String, Value>,
 }
@@ -123,6 +133,46 @@ impl Settings {
             })
             .collect()
     }
+
+    /// Where album artists come from; `file` names the settings file in an
+    /// error.
+    fn album_artist(&self, file: &Path) -> Result<AlbumArtistMode> {
+        let Some(value) = &self.album_artist else {
+            return Ok(AlbumArtistMode::default());
+        };
+        AlbumArtistMode::deserialize(value).map_err(|_| {
+            anyhow!(
+                "the album artist setting in {} is {value}, which this version cannot use; set it with `rustunes config album-artist shared` or `rustunes config album-artist tags`",
+                file.display()
+            )
+        })
+    }
+
+    /// The text placed between artists; `file` names the settings file in
+    /// an error.
+    fn separator(&self, file: &Path) -> Result<String> {
+        let problem = match &self.artist_separator {
+            None => return Ok(artists::DEFAULT_SEPARATOR.to_owned()),
+            Some(Value::String(text)) => match artists::separator_problem(text) {
+                None => return Ok(text.clone()),
+                Some(problem) => problem,
+            },
+            Some(_) => "the separator is not text",
+        };
+        anyhow::bail!(
+            "the artist separator in {} cannot be used: {problem}; set another with `rustunes config artist-separator TEXT`, such as the default with `rustunes config artist-separator \"{}\"`",
+            file.display(),
+            artists::DEFAULT_SEPARATOR
+        )
+    }
+
+    /// How artists are sent, with each absent setting at its default.
+    fn artists(&self, file: &Path) -> Result<artists::Settings> {
+        Ok(artists::Settings {
+            album_artist: self.album_artist(file)?,
+            separator: self.separator(file)?,
+        })
+    }
 }
 
 /// One hand-set entry: an ID (a string or a number) or `none`; `None` when
@@ -186,6 +236,8 @@ pub(super) fn artist_links() -> Result<Option<ArtistLinkSettings>> {
     }))
 }
 
+/// The settings in `path`, as written: an artist setting is checked where
+/// it is used.
 fn read(path: &Path) -> Result<Settings> {
     match fs::read(path) {
         Ok(bytes) => serde_json::from_slice(&bytes)
@@ -193,6 +245,12 @@ fn read(path: &Path) -> Result<Settings> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Settings::default()),
         Err(error) => Err(error).with_context(|| format!("reading {}", path.display())),
     }
+}
+
+/// How artists are sent to the phone, from the settings file.
+pub(super) fn artists() -> Result<artists::Settings> {
+    let file = path()?;
+    read(&file)?.artists(&file)
 }
 
 /// Replace the settings file whole: a reader sees the old file or the new.
@@ -663,6 +721,88 @@ fn update_artist_link(
     )
 }
 
+/// The line telling that tracks already on the phone follow a change.
+const FOLLOWS: &str = "Songs already on the phone change at the next sync.";
+
+/// `config album-artist [shared|tags]`: set where album artists come from,
+/// or print it. Setting it works whatever the file held before.
+pub(super) fn set_album_artist(mode: Option<AlbumArtistMode>) -> Result<()> {
+    let file = path()?;
+    let mut settings = read(&file)?;
+    let Some(mode) = mode else {
+        let current = settings.album_artist(&file)?;
+        return report(
+            &file,
+            &[("album_artist", serde_json::to_value(current)?)],
+            false,
+            || println!("{}", current.as_str()),
+        );
+    };
+    let before = settings.album_artist(&file).ok();
+    settings.album_artist = Some(serde_json::to_value(mode)?);
+    write(&file, &settings)?;
+    let changed = before != Some(mode);
+    report(
+        &file,
+        &[("album_artist", serde_json::to_value(mode)?)],
+        changed,
+        || {
+            println!(
+                "Album artist: {}. {}",
+                mode.as_str(),
+                match mode {
+                    AlbumArtistMode::Shared =>
+                        "The songs of an album are listed under the one artist they all share.",
+                    AlbumArtistMode::Tags =>
+                        "Each song is listed under its file's album artist, or under all its artists without one.",
+                }
+            );
+            if changed {
+                println!("{FOLLOWS}");
+            }
+        },
+    )
+}
+
+/// `config artist-separator [TEXT]`: set the text placed between artists,
+/// or print it. Setting it works whatever the file held before.
+pub(super) fn set_artist_separator(separator: Option<&str>) -> Result<()> {
+    let file = path()?;
+    let mut settings = read(&file)?;
+    let Some(separator) = separator else {
+        let current = settings.separator(&file)?;
+        return report(
+            &file,
+            &[("artist_separator", Value::String(current.clone()))],
+            false,
+            || println!("{current:?}"),
+        );
+    };
+    if let Some(problem) = artists::separator_problem(separator) {
+        anyhow::bail!(
+            "{problem}; choose a text with a space and no letters or digits, such as \"; \" or \" & \""
+        );
+    }
+    let before = settings.separator(&file).ok();
+    settings.artist_separator = Some(Value::String(separator.to_owned()));
+    write(&file, &settings)?;
+    let changed = before.as_deref() != Some(separator);
+    report(
+        &file,
+        &[("artist_separator", Value::String(separator.to_owned()))],
+        changed,
+        || {
+            println!(
+                "Artist separator: {separator:?}. A song by two artists reads {:?}.",
+                artists::join(&["Artist A", "Artist B"], separator)
+            );
+            if changed {
+                println!("{FOLLOWS}");
+            }
+        },
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -730,6 +870,110 @@ mod tests {
         );
         let error = settings.convert_flac(&file).unwrap_err().to_string();
         assert!(error.contains("rustunes config convert-flac on"), "{error}");
+        fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[test]
+    fn artist_settings_default_when_absent_and_keep_other_keys() {
+        let directory =
+            std::env::temp_dir().join(format!("rustunes-config-artists-{}", std::process::id()));
+        let file = directory.join("rustunes/config.json");
+        assert_eq!(
+            read(&file).unwrap().artists(&file).unwrap(),
+            artists::Settings::default()
+        );
+        assert_eq!(artists::Settings::default().separator, "; ");
+        assert_eq!(
+            artists::Settings::default().album_artist,
+            AlbumArtistMode::Shared
+        );
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(
+            &file,
+            br#"{"library":"/music","phones":{"x":{"library":"/y"}},"added_later":1}"#,
+        )
+        .unwrap();
+        let mut settings = read(&file).unwrap();
+        settings.album_artist = Some(serde_json::json!("tags"));
+        settings.artist_separator = Some(serde_json::json!(" & "));
+        write(&file, &settings).unwrap();
+        let written: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        assert_eq!(
+            written,
+            serde_json::json!({"library": "/music", "phones": {"x": {"library": "/y"}},
+                "added_later": 1, "album_artist": "tags", "artist_separator": " & "})
+        );
+        assert_eq!(
+            read(&file).unwrap().artists(&file).unwrap(),
+            artists::Settings {
+                album_artist: AlbumArtistMode::Tags,
+                separator: " & ".into()
+            }
+        );
+        // Back to the defaults: the keys go.
+        let mut settings = read(&file).unwrap();
+        settings.album_artist = None;
+        settings.artist_separator = None;
+        write(&file, &settings).unwrap();
+        let written: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        assert_eq!(
+            written,
+            serde_json::json!({"library": "/music", "phones": {"x": {"library": "/y"}},
+                "added_later": 1})
+        );
+        // A value this version cannot use is refused where it is used, with
+        // what to do; the file still reads, so the other settings work and
+        // the command that names the fix can replace the value.
+        for (bad, fix) in [
+            (
+                &br#"{"library":"/music","artist_separator":""}"#[..],
+                "config artist-separator",
+            ),
+            (
+                br#"{"library":"/music","artist_separator":"   "}"#,
+                "config artist-separator",
+            ),
+            (
+                br#"{"library":"/music","artist_separator":";\n"}"#,
+                "config artist-separator",
+            ),
+            (
+                br#"{"library":"/music","artist_separator":"0123456789"}"#,
+                "config artist-separator",
+            ),
+            (
+                br#"{"library":"/music","artist_separator":"and"}"#,
+                "config artist-separator \"; \"",
+            ),
+            (
+                br#"{"library":"/music","artist_separator":"/"}"#,
+                "config artist-separator \"; \"",
+            ),
+            (
+                br#"{"library":"/music","artist_separator":7}"#,
+                "config artist-separator",
+            ),
+            (
+                br#"{"library":"/music","album_artist":"everyone"}"#,
+                "config album-artist",
+            ),
+        ] {
+            fs::write(&file, bad).unwrap();
+            let mut settings = read(&file).unwrap();
+            assert_eq!(
+                settings.library(&file).unwrap().as_deref(),
+                Some(Path::new("/music"))
+            );
+            let error = format!("{:#}", settings.artists(&file).err().unwrap());
+            assert!(error.contains(fix), "{error}");
+            settings.album_artist = None;
+            settings.artist_separator = None;
+            write(&file, &settings).unwrap();
+            assert_eq!(
+                read(&file).unwrap().artists(&file).unwrap(),
+                artists::Settings::default()
+            );
+        }
         fs::remove_dir_all(&directory).unwrap();
     }
 }

@@ -302,6 +302,11 @@ pub(super) fn event(event: &Event<'_>) {
         tracing::info!("Leftover song files: {error}");
         return;
     }
+    if let Event::AlbumCoversWaiting(Some(error)) = event {
+        tracing::warn!(target: SHOWN, "{line}");
+        tracing::info!("Album covers left for the next sync: {error}");
+        return;
+    }
     if let Event::Observation(Observation::LeftoverItemRows(rows)) = event {
         tracing::warn!(target: SHOWN, "{line}");
         // The terminal line keeps it plain; the log keeps the rows.

@@ -195,6 +195,17 @@ impl Issue {
 }
 
 pub fn inspect(path: &Path, decode: bool) -> Report {
+    inspect_credited(path, decode, None)
+}
+
+/// [`inspect`] of a source whose artist fields were chosen with its album
+/// (`SourceCollection::assign_credits`), or alone (`credits_alone`): its tags
+/// are checked as they will be projected.
+pub fn inspect_credited(
+    path: &Path,
+    decode: bool,
+    credits: Option<&music_protocol::media::credits::Credits>,
+) -> Report {
     let mut report = Report {
         schema: "rustunes.validation",
         path: path.to_string_lossy().into_owned(),
@@ -225,7 +236,7 @@ pub fn inspect(path: &Path, decode: bool) -> Report {
             OTHER_PROFILE
         };
         report.mp3_library_eligibility = Some("not_checked");
-        match music_protocol::media::mpeg::read(path) {
+        match super::source_collection::read_other(path, credits) {
             Ok(source) => {
                 report.profile = if source.stream.is_none() {
                     MPEG1_PROFILE
@@ -287,10 +298,8 @@ pub fn inspect(path: &Path, decode: bool) -> Report {
                 }
                 if decode {
                     match decode_audio(path, DECODE_DEADLINE).and_then(|()| {
-                        ensure!(
-                            music_protocol::media::mpeg::read(path)? == source,
-                            "source changed during decode"
-                        );
+                        let again = super::source_collection::reread_other(path, &source)?;
+                        ensure!(again == source, "source changed during decode");
                         Ok(())
                     }) {
                         Ok(()) => report.decode = Decode::Passed,
@@ -314,7 +323,7 @@ pub fn inspect(path: &Path, decode: bool) -> Report {
             .any(|issue| issue.severity == Severity::Error);
         return report;
     }
-    if let Err(error) = inspect_inner(path, decode, &mut report) {
+    if let Err(error) = inspect_inner(path, decode, credits, &mut report) {
         report.issue(
             Severity::Error,
             "source_inspection_failed",
@@ -328,7 +337,12 @@ pub fn inspect(path: &Path, decode: bool) -> Report {
     report
 }
 
-fn inspect_inner(path: &Path, decode: bool, report: &mut Report) -> Result<()> {
+fn inspect_inner(
+    path: &Path,
+    decode: bool,
+    credits: Option<&music_protocol::media::credits::Credits>,
+    report: &mut Report,
+) -> Result<()> {
     ensure!(
         path.to_str().is_some(),
         "source path must be UTF-8 for the CLI report"
@@ -344,7 +358,8 @@ fn inspect_inner(path: &Path, decode: bool, report: &mut Report) -> Result<()> {
             Ok(_) => error,
         })
         .context("checking ALAC container and encoded audio identity")?;
-    let tags = metadata::read(path).context("reading standard MP4 metadata")?;
+    let tags = super::source_collection::read_alac(path, credits)
+        .context("reading standard MP4 metadata")?;
     check_tags(&tags, report);
     if let Ok(projected) = tags.projected() {
         report.projected_tags = Some(ProjectedTags::new("first_standard_data_value", &projected));
@@ -503,7 +518,19 @@ fn check_alac_tags(source: &metadata::Metadata, issues: &mut Vec<Issue>) {
                 format!("The current insertion profile requires a standard {name} tag."),
             );
         }
-        if values.len() > 1 {
+        if values.len() > 1
+            && source.credits().is_some()
+            && matches!(name, "artist" | "album_artist")
+        {
+            issue(
+                Severity::Warning,
+                "multiple_tag_values",
+                format!(
+                    "{name} contains {} ordered values. They are sent as one, joined with the artist separator.",
+                    values.len()
+                ),
+            );
+        } else if values.len() > 1 {
             issue(
                 Severity::Warning,
                 "multiple_tag_values",

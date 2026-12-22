@@ -123,7 +123,7 @@ pub(super) fn ensure_sources(frozen: &SourceCollection, control: &Control) -> Re
     control.check()?;
     frozen.ensure_unambiguous()?;
     let selected = source_collection::select(&frozen.root, &frozen.options)?;
-    let fresh = source_collection::inspect_with_progress(&selected, |_, _| control.check())?;
+    let mut fresh = source_collection::inspect_with_progress(&selected, |_, _| control.check())?;
     fresh.ensure_unambiguous()?;
     ensure!(
         fresh.root == frozen.root
@@ -133,7 +133,10 @@ pub(super) fn ensure_sources(frozen: &SourceCollection, control: &Control) -> Re
             && fresh.selection_stats.selected_bytes == frozen.selection_stats.selected_bytes,
         "source selection changed during pre-session refresh"
     );
-    for (a, b) in frozen.tracks.iter().zip(&fresh.tracks) {
+    for (a, b) in frozen.tracks.iter().zip(&mut fresh.tracks) {
+        // The tags are compared; the artist fields chosen with the album
+        // stay the frozen ones.
+        b.metadata.set_credits(a.metadata.credits().cloned());
         ensure!(
             a.relative_path == b.relative_path
                 && a.fingerprint == b.fingerprint

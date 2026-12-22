@@ -214,7 +214,9 @@ impl PreparedSource {
             expected.fingerprint.file_bytes <= music_protocol::protocol::transfer::MAX_AUDIO,
             "MPEG source exceeds the existing 64 MiB native audio transfer limit"
         );
-        let source = music_protocol::media::mpeg::read(path)?;
+        // The tags are compared; the artist fields chosen with the album
+        // stay those of the reading it is checked against.
+        let source = crate::engine::planning::source_collection::reread_other(path, expected)?;
         ensure!(&source == expected, "MPEG source changed after selection");
         let identity = source.transferred_identity()?;
         let assessment = assess(&source);

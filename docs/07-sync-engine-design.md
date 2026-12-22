@@ -182,9 +182,10 @@ without adopting this tool's policies.
   the Airlock staging folders, the Lockdown steps (chapters 02 and 03).
 - `media`: readers for ALAC, AAC family, MP3 and the other formats; encoded
   identities (`EncodedAlac`, `EncodedMpeg1Layer3`, `EncodedAudio`); the MP3 tag
-  projection and Apple's MP3 timing and gapless rule (chapter 06); artwork
-  facts; the format table that holds each format's `audio_format`, kind and
-  phone limits.
+  projection and Apple's MP3 timing and gapless rule (chapter 06); the artist
+  fields a caller chose, which a projection sends in place of the artist tags
+  (`media::credits`); artwork facts; the format table that holds each format's
+  `audio_format`, kind and phone limits.
 - `catalogue`: parsing the phone's SQLite catalogue and its companion files,
   the raw full-table reader and the typed model of the 45 tables used to
   compare states, the delete encoders and the removal model (what a session
@@ -198,11 +199,12 @@ not establish that the tool may touch it.
 ### 2.2 What lives in `rustunes`
 
 - `cli`: argument parsing, progress, human output and the JSON record stream
-  of `--message-format json`, the host's settings (the library directory),
-  completions.
-- `engine::planning`: source selection, validation, matching, additive,
-  mirror and removal plans, metadata scheduling, saved plans and change plans,
-  replacement proposals.
+  of `--message-format json`, this computer's settings (the library directory
+  and the artist settings), completions.
+- `engine::planning`: source selection, validation, matching, the artist
+  names and the album-artist rule (section 4.9), additive, mirror and removal
+  plans, metadata scheduling, saved plans and change plans, replacement
+  proposals.
 - `engine::execution`: the batch senders (insert, removal, metadata), single
   insertion, artwork, coordinations (Clear, replace-library, replace-track),
   `pull`, FLAC-to-ALAC conversion, device connection (USB and Wi-Fi).
@@ -804,13 +806,19 @@ DESIGN, CONFIRMED on the phone.
   desired value, the comment and the sort names included.
   `push` keeps catalogue values and reports differences.
 - **Receiver rules decide what a session can carry.** The phone applies groups
-  by name and revision. An artist or album-artist edit is safe only for the
-  group's stored representative. One representative may leave a group per
-  session. A year change and an album join are separate. So the planner
+  by name and revision. An artist edit is safe only for the group's stored
+  representative. An album-artist edit needs the album artist's
+  representative, which must represent its artist too unless the artist text
+  stays ([chapter 5](05-receiver-operations.md), section 2). One
+  representative may leave a group per session. A year change and an album
+  join are separate. So the planner
   simulates the whole sequence on the capture, including the verifier's
   representative hand-over, and packs what each session can carry. Renaming
-  an artist shared by two tracks takes two sessions. If the sequence could
-  not finish, nothing is sent and the plan says how many sessions it needs.
+  an artist shared by two tracks takes two sessions. The planner runs the
+  same simulation on the snapshot it plans from: an Update no sequence can
+  finish is left out whole, as "metadata update needs replacement", and the
+  rest of the run goes on (section 4.9). If the sequence needs more sessions
+  than one run allows, nothing is sent and the plan says how many it needs.
 - **A coverless representative may move.** In an edit session, as in a
   delete session, the phone may move the representative of an album artist,
   artist or genre that has no cover of its own to the group's lowest member
@@ -867,6 +875,112 @@ DESIGN.
   Without a pull, existing tracks stay untouched: they can be matched and kept,
   but not pruned or updated. A new empty journal does not resolve unfinished
   work.
+
+### 4.9 Artists and album artists
+
+DESIGN. The phone keeps one artist and one album artist per track, and files
+the track's album and its Artists entry under the effective album artist
+([chapter 4](04-media-library-database.md), sections 5.4 and 7.2). A track
+without an album-artist tag is filed under its whole artist text, so a track
+by "Artist A; Artist B" opens an Artists entry and an album of its own. So the
+tool chooses the four artist fields it sends (artist, album artist and their
+sort names) after every source is inspected and before anything is planned.
+It never writes them into the files. The choice is the app's: the protocol
+library only sends the fields it is given (section 2.1).
+
+- **Artist names.** Each value of a track's artist tag, and of its
+  album-artist tag, is split into artist names:
+  - at `;`, `/` or `&` with whitespace on at least one side, so "Zq/Zr" stays
+    one name;
+  - at `feat.`, `ft.`, `feat`, `ft` or `featuring` as separate words, in any
+    case;
+  - at a lowercase `x` between spaces;
+  - at the configured separator, wherever it appears.
+
+  A bracketed credit ("A (feat. B)") is unwrapped first. A name listed again
+  in another case is dropped. Names are compared character by character in
+  lowercase, with no fuller case folding, so "Straße" and "STRASSE" stay two
+  names. The names are joined with the separator (`config artist-separator`,
+  `"; "` by default) into the track's artist credit. An artist or album-artist
+  tag with several values is joined the same way in every format; other
+  fields keep their format's own rule ([chapter 4](04-media-library-database.md),
+  section 5.3).
+
+  A separator must hold a space and no letter or digit, so it never matches
+  inside a name ("and" would split "Zq Sander", "/" a name like "Zq/Zr") and a
+  credit joined with it splits back into the same names. `"; "` and `", "`
+  qualify. A settings file that holds another is refused where the setting is
+  used, naming `rustunes config artist-separator`; the `config` commands still
+  run.
+
+  A name that itself holds a separator is split, and there is no switch to
+  turn splitting off. So a duo tagged "Zq A & Zq B" on every track of its album
+  is two names, and the album goes under the first, "Zq A".
+- **One album artist per album** (`config album-artist shared`, the default).
+  A track names the artists of its album-artist tag when it has one, else
+  those of its artist credit. Tracks are one album when they have the same
+  album name (compared as group names are compared when matching albums:
+  exactly, or in ASCII case when both are ASCII) and name a common artist,
+  directly or through other tracks of that name. So same-named albums by other
+  artists stay apart, and a track that names nobody else on its album is an
+  album of its own. The tracks of an album (ordered by disc, track and path)
+  are given one album artist by the first rule that applies:
+
+  | Rule | When | Album artist |
+  | --- | --- | --- |
+  | `tag` | the track's album-artist tag names one artist | that tag, with its sort tag |
+  | `phone_album` | an add-only run (`push`, `plan --add-only`, `plan --add-remove`), and exactly one album of that name on the phone, not a compilation, is filed under a name every track of the album names | that album's artist, so the tracks join it together |
+  | `common` | every track of the album names one name | the first such name on the album's first track |
+  | `first_listed` | no name is common | each track's own first-listed name |
+
+  `phone_album` and `common` decide for the whole album at once: one track
+  never joins the album on the phone while the rest of its album goes to
+  another.
+
+  An album-artist tag naming several artists goes through the same rules, so
+  no combined entry is left. An album artist is sent only when the track has
+  an album-artist tag or the chosen name differs from its credit: a track by
+  the album's artist alone goes without one, as Apple's host sends it. A
+  chosen album artist has no sort tag, so the usual default applies (section
+  9.2).
+- **Compilations** keep their own album-artist tag, joined. None is derived
+  for one: the first-listed rule would scatter a compilation over many albums.
+- **`config album-artist tags`** sends each track's tags, joined, and derives
+  nothing.
+- **The credits travel with the source.** Every later read of the file
+  (insertion, conversion, cover extraction, verification, settling and
+  recovery) compares the file's tags with the inspection and keeps the plan's
+  credits. A reconverted FLAC must still give the same bytes. Retained evidence
+  carries them: a single insert's journaled operation and a batch's input file.
+- **Plans.** A plan and a change plan record both settings (`artists`) and,
+  for each album where a track goes under an artist its tags alone would not
+  give, the album artist, the rule (`rule`), the number of tracks (`tracks`),
+  how many move (`moved`) and their paths. The text plan prints one line per
+  such album with a track the run adds or updates, and one for an album whose
+  moving tracks the group rules all leave where they are (below), pointing to
+  their SKIP lines. A saved plan made under other settings, or whose settings
+  this version cannot read, is refused before it is rebuilt, saying to make a
+  new plan. `validate FILE` works offline: it credits the file as a push of
+  that file alone, to a phone without its album, would.
+- **Apple Music artist links.** When `link-artists` is on (section 9.6), the
+  pre-phone lookup credits the selected sources under the current artist
+  settings first, so Apple Music lookups use each track's chosen album artist
+  rather than its raw tag. Because the lookup runs offline without the phone's
+  catalogue, in an add-only run (`push`, `plan --add-only`,
+  `plan --add-remove`) `phone_album` may later choose a different existing
+  album artist than `common` or `first_listed` chose before the phone was
+  reached; `plan` then shows the lookup for the pre-phone-album name, with no
+  phone-side effect because an album artist already on the phone ignores
+  `store_info.artist_id`.
+- **Tracks already on the phone.** A new credit is an ordinary metadata Update
+  (section 4.7). The phone moves a track's album artist only for the stored
+  representative of its album-artist group, so the tracks of a group move one
+  session after another, each once the one before has left
+  ([chapter 5](05-receiver-operations.md), section 2). A track whose group
+  keeps a representative that does not move, or whose artist text changes
+  too while another member represents its artist, cannot follow. Its Update
+  is left out as "metadata update needs replacement", the rest of the run
+  goes on, and `sync --replace-changed` replaces the track, losing its plays.
 
 ## 5. Execution
 
@@ -1082,6 +1196,7 @@ The table lists what was observed on the phone and what the tool does.
 | Insert batch abandoned before any upload | Deleted some of its own rows, kept the rest without audio | Rows the phone deleted are recorded as **removed by the phone** (a fourth target outcome, section 3.3). The remaining locationless rows are compensated. CONFIRMED |
 | Insert batch where the host stopped before completing a non-ALAC destination | Row created, no audio | Compensated. Completion takes the MPEG path for `.mp3` destinations. CONFIRMED |
 | Phone restarted: the `Airlock` staging folders are gone | Folders absent | Inserts, batches and cover updates accept the staging folders absent and create them after Started, before the first upload. CONFIRMED |
+| Metadata batch applied while the phone matched its new album artists to Apple Music artists ([chapter 5](05-receiver-operations.md), changes between sessions) | Applied, and was still writing during the capture | The run's capture fails and the batch stays Started. The same command settles it: the verifier accepts the Apple Music artist ID (`store_id`), the revisions moved above the session's block, the artist image and the hero revision, and a matched artist's former place in the block |
 | Catalogue written between the audio index and the plan | Moved the catalogue log | One recapture within the original deadline before anything is sent. A batch that was never sent costs nothing |
 | Single insert, killed at the first Progress | Rolled back: anchor and track set unchanged, staging empty | `resume` proves it from a fresh observation: settled **NotApplied**. CONFIRMED |
 | Single insert, killed mid-upload (2 of 13 MiB sent) | Applied the metadata: a row with no file | `resume` settles it **Compensated** by a verified removal batch. CONFIRMED |
@@ -1862,6 +1977,33 @@ DESIGN, CONFIRMED.
   cover went without one.
 - Mixed albums (one covered member, one not) verified in one session.
   CONFIRMED.
+- **Albums an edit leaves without a cover.** CONFIRMED on iOS 27.2.1. An album
+  an edit session creates registers no cover, and the Music app shows none
+  (chapter 05, section 2). A sync plans one cover for each album with live
+  tracks and no cached cover: the proven cover of its first kept owned ALAC,
+  by disc and track number, sent again in a sync session of its own, which the
+  album takes. The plan names it (`COVER ... for its album, which shows none`).
+  An album with no such member (only MP3s or FLACs, or tracks without a cover)
+  stays as it is: the follow-up step sends only ALAC covers. Add-only syncs
+  send none.
+
+  A sync whose edits moved such a track (an owned ALAC with a verified cover)
+  into another album makes a cover pass: it plans again from a fresh capture
+  and sends these covers (notice `album_covers_following`), and makes one more
+  pass if that pass's own edits move more tracks, at most two. A cover pass
+  that adds nothing skips `apply`'s whole-library check: right after the edits
+  the phone may still renumber its library and match new album artists to Apple
+  Music artists ([chapter 5](05-receiver-operations.md), changes between
+  sessions), and each cover and edit session checks what it changes. The
+  pass's plan, apply, held and finished reports stay quiet, so the run prints
+  one result and sends one `sync` report, which counts every pass's work. A
+  cover pass that fails or is held, or albums still waiting after the last
+  pass, never fail the sync: a notice (`album_covers_waiting`) says that the
+  next `rustunes sync` sends the covers, the `sync` report's
+  `album_covers_waiting` is true, and the run, not having sent everything,
+  exits 3. `apply` of a saved plan sends only what its plan lists and makes no
+  cover pass: when its edits moved such a track, it gives the same notice and
+  exits 3.
 
 **Cover formats.** DESIGN, CONFIRMED on the phone. Apple's sync sends JPEG and
 PNG covers unchanged and converts other image types to PNG (chapter 06,
@@ -2106,9 +2248,17 @@ The design:
   byte for byte the one sent without the feature (tested).
 - **Which songs.** Only songs that reach the phone as MP4: ALAC and AAC
   `.m4a` files, and FLACs sent as ALAC (section 9.5). MP3s, FLACs sent as
-  FLAC and compilations take no part. A song without an album artist counts
-  under its own artist, as the phone files it. One ID belongs to an album
-  artist, and every new song of that album artist carries it.
+  FLAC and compilations take no part. Before grouping songs by album artist,
+  the lookup credits the selection under the current artist settings
+  (section 4.9), without the phone's catalogue, so lookups use the chosen
+  album artist (or the track's artist credit when no album artist is sent, as
+  the phone files it). One ID belongs to an album artist, and every new song
+  of that album artist carries it. Because the lookup runs before the phone is
+  reached, an add-only run (`push`, `plan --add-only`, `plan --add-remove`)
+  whose `phone_album` rule later joins an existing album under another artist
+  may show a lookup in `plan` for the offline name; the phone-side result is
+  unaffected, as an album artist already on the phone ignores
+  `store_info.artist_id`.
 - **Where an ID comes from, first match wins.** A hand-set link
   (`config artist-link "<album artist>" <ID|none|auto>`, kept as
   `artist_links`, each ID a string (a JSON number is also accepted when
@@ -2221,7 +2371,7 @@ rustunes push ~/Downloads/album --message-format json --batch-size 20
 | 0 | The command did all its work. |
 | 1 | It failed; the `result` record carries the error. |
 | 2 | clap refused the command line (unknown command, bad value). |
-| 3 | It ran but did not finish its work: blocked by conflicts, cancelled at a prompt, verification findings, a FLAC whose conversion failed while it was being sent, removals held because a source could not be read. |
+| 3 | It ran but did not finish its work: blocked by conflicts, cancelled at a prompt, verification findings, a FLAC whose conversion failed while it was being sent, removals held because a source could not be read, album covers left for the next sync. |
 
 A source `sync` or `push` leaves out when it plans (a Skip, section 4.1: a tag
 the phone can't hold, a format it doesn't play, an MP3 profile it doesn't send)
@@ -2357,6 +2507,8 @@ its details.
 | `journal_started` | info | `journal`, `installed` (false on a dry run, whose `journal` is in its run directory): with none to carry, the journal of a phone `init` prepared that holds no track was started, binding nothing (section 3.5) |
 | `updates_scheduled` | info | `tracks`, `sessions` |
 | `sync_continuing` | info | `remaining`: actions a fresh sync runs one per session |
+| `album_covers_following` | info | the sync's edits moved tracks into other albums; a cover pass sends covers to those that show none (section 9.3) |
+| `album_covers_waiting` | warning, or info when `error` is null | `error`: why a cover pass failed or was held, or null for `apply`, which makes none: albums the edits moved tracks into may still show no cover, and the next `sync` sends their covers (section 9.3) |
 | `converting_flacs` | info | `directory` |
 | `artist_lookup` | info | `artists`, `estimate_seconds`: this many album artists need an Apple Music lookup, which takes about that long at Apple's pace; the text gives the time when it is over a minute (section 9.6) |
 | `artist_lookup_slowed` | info | `wait_seconds`: Apple refused a request, and the next try waits that long |
@@ -2430,13 +2582,13 @@ command may write several reports: `sync` writes `removal`, `plan` and `sync`.
 
 | Kind | Written by | Holds |
 |------|------------|-------|
-| `plan` | `plan`, `sync`, `push`, `apply` | The plan's counts (`additions`, `matched`, `updates`, `conflicts`, `skipped`), `ready`, `actions` (`add` (with `convert_flac`), `update` with its `changes`, `conflict`, `skip`, `finish_cover` and `send_cover` (these two with the cover's `bytes`); each with its `path`), `blockers`, `artwork_recent_resets`, `preserved_unmatched_device_tracks`, `excluded_sources`. A `conflict` holds the run and carries `code`, a plain `reason` and the planner's `message`; a `skip` is a source left out, with `code`, a plain `reason` (what is wrong and how to fix it) and the refusal in full as `detail`. A plan whose only refusals are skips is `ready`. Tracks it keeps as they are are only counted. |
+| `plan` | `plan`, `sync`, `push`, `apply` | The plan's counts (`additions`, `matched`, `updates`, `conflicts`, `skipped`), `ready`, `actions` (`add` (with `convert_flac`), `update` with its `changes`, `conflict`, `skip`, `finish_cover`, `send_cover` and `send_album_cover` (these three with the cover's `bytes`; `send_album_cover` sends the cover again for its album, which shows none); each with its `path`), `blockers`, `artwork_recent_resets`, `preserved_unmatched_device_tracks`, `excluded_sources`. A `conflict` holds the run and carries `code`, a plain `reason` and the planner's `message`; a `skip` is a source left out, with `code`, a plain `reason` (what is wrong and how to fix it) and the refusal in full as `detail`. A plan whose only refusals are skips is `ready`. Tracks it keeps as they are are only counted. |
 | `plan_document` | `plan` | The complete saved plan, as `plan --json` prints it. |
-| `artist_links` | `plan` with `link-artists` on | `artists`: each album artist of the selection (`album_artist`) and its `result`: `linked` (with `apple_music_artist_id` and `from`: `setting`, `tag`, `saved` or `apple_music`), `never`, `not_found`, `unclear` (with the `apple_music_artist_ids` that fit), or `not_looked_up`. |
+| `artist_links` | `plan` with `link-artists` on | `artists`: each chosen album artist of the selection (`album_artist`, credited offline before the phone's catalogue is read) and its `result`: `linked` (with `apple_music_artist_id` and `from`: `setting`, `tag`, `saved` or `apple_music`), `never`, `not_found`, `unclear` (with the `apple_music_artist_ids` that fit), or `not_looked_up`. |
 | `change_plan` | `plan --remove-missing`, `--add-remove`, `--replace-changed`, `--replace-library`; `apply` of such a plan | The plan, as `plan --json` prints it. |
 | `change_apply` | `apply` | `outcome`, `removed`/`removals`, `additions`, `updates`, `message` |
 | `apply` | `sync`, `push` and `apply` when they send one track per session or check a plan | `result` (`preflight`, `unchanged`, `completed`), `additions`, `metadata_updates`, `message` |
-| `sync` | `sync`, `push`, `apply` | `outcome` (`blocked`, `dry_run`, `completed`), `run`, `plan`, `journal`, `managed_covers_verified`, `existing_unmanaged_covers_unverified`, `metadata_updates_verified`, `covers_left_out`, `skipped`, `skipped_count`, `message`. `skipped` lists each source left out: `path`, `code`, `reason`, `detail` and `stage` (`plan`: the plan left it out; `send`: its FLAC's conversion failed while it was being sent). A dry run lists what it would skip. The run directory's `complete.json` keeps the same list. |
+| `sync` | `sync`, `push`, `apply` | `outcome` (`blocked`, `dry_run`, `completed`), `run`, `plan`, `journal`, `managed_covers_verified`, `existing_unmanaged_covers_unverified`, `metadata_updates_verified`, `covers_left_out`, `album_covers_waiting`, `skipped`, `skipped_count`, `message`. `skipped` lists each source left out: `path`, `code`, `reason`, `detail` and `stage` (`plan`: the plan left it out; `send`: its FLAC's conversion failed while it was being sent). A dry run lists what it would skip. The run directory's `complete.json` keeps the same list. One report covers the whole run: its counts and `skipped` take in the passes a sync makes on its own after insert batches and for album covers (section 9.3). `album_covers_waiting` is true when albums the run's edits moved tracks into may still show no cover; the next `sync` sends them. |
 | `removal_selection` | `delete`, `prune`, `clear`, `sync` | The selection, as `delete --json` prints it: the tracks proposed for removal, those kept and why, playlists, blockers. |
 | `removal` | `delete`, `prune`, `clear`, `sync` | `removed`, `deleted_playlists`, `evidence`, `message` |
 | `replacement_proposal` | `sync --replace-library`, `--replace-changed` | `kind`, `continuing`, `removals`, `sources`, `selection` |
@@ -2459,7 +2611,7 @@ command may write several reports: `sync` writes `removal`, `plan` and `sync`.
 | `validation` | `validate` | As `validate --json` prints it. |
 | `scan` | `scan` | As `scan --json` prints it. |
 | `cache_statistics`, `cache_prune` | `cache stats`, `cache prune` | As `--json` prints them. |
-| `config` | `config library`, `convert-flac`, `link-artists`, `store-country`, `artist-link` | `file`, `changed`, and the setting: `library` (`null` when unset), `convert_flac`, `link_artists` (boolean, or `unusable` when `config link-artists on` is declined over a stored value that cannot be read), `store_country`; `artist-link` gives `album_artist` and `artist_link` (an Apple Music artist ID as a string, `none`, `auto`, or `unusable` when the entry or the whole `artist_links` table cannot be read), or without a name all of them as `artist_links` (an object, or `unusable` when `artist_links` is not an object) |
+| `config` | `config library`, `convert-flac`, `album-artist`, `artist-separator`, `link-artists`, `store-country`, `artist-link` | `file`, `changed`, and the setting: `library` (`null` when unset), `convert_flac`, `album_artist` (`shared` or `tags`), `artist_separator` (its text), `link_artists` (boolean, or `unusable` when `config link-artists on` is declined over a stored value that cannot be read), `store_country`; `artist-link` gives `album_artist` and `artist_link` (an Apple Music artist ID as a string, `none`, `auto`, or `unusable` when the entry or the whole `artist_links` table cannot be read), or without a name all of them as `artist_links` (an object, or `unusable` when `artist_links` is not an object). A setting the file does not hold reads as its default. |
 | `completions` | `completions` | `shell`, `script` |
 | `probe` | `probe` | `frames` (`command`, `payload_bytes`), `sync_allowed`, `ping_sent`, `pong`, `pong_session`, `trace_dir`, `message` |
 | `syslog` | `syslog` | `lines`, `output`, `message` |
@@ -2545,7 +2697,9 @@ Known limits (all DESIGN unless noted):
   deletes them.
 - Tags the catalogue does not take (a described comment such as `iTunNORM`,
   an ID3v1 tag) stay in the file and are not projected.
-- A cleared genre or composer costs a replacement and its losses.
+- A cleared genre or composer costs a replacement and its losses, and so does
+  a track already on the phone whose album artist the phone cannot move in place
+  (section 4.9).
 - Fraunhofer's CRC-protected MP3 marker is not read (such a file takes the
   tail search), and the Sound Check energy Apple sends for an MP3 is not
   derived.
@@ -2638,6 +2792,9 @@ These were decided and tested, not discovered:
 - change plans pinned to the steps they run (section 4.4);
 - `push`, a mirroring `sync` with a confirmed removal, the replacements and
   `pull` as separate commands with stated losses (section 4.5);
+- one album artist shared by an album's tracks, and artist credits split and
+  joined with one separator, chosen by rustunes and never written to the files
+  (section 4.9);
 - a conservative refusal list (section 1.3);
 - no backup, and no source modification except opt-in `.m4a` `atID` tagging under `config link-artists on` (sections 1.2 and 9.6);
 - stat-keyed fingerprint cache keyed by the phone's UDID, cover proof and

@@ -4,8 +4,11 @@ use crate::engine::{self, ChangePlan};
 use anyhow::Result;
 use std::io::{IsTerminal, Write};
 
-pub(super) fn plan(request: engine::ChangePlanRequest<'_>, json: bool) -> Result<bool> {
-    let engine = super::configured_engine()?;
+pub(super) fn plan(
+    engine: &engine::Engine,
+    request: engine::ChangePlanRequest<'_>,
+    json: bool,
+) -> Result<bool> {
     let planned = engine.plan_change(request)?;
     if super::machine::enabled() {
         if !planned.plan.ready() {
@@ -58,6 +61,7 @@ pub(super) fn show(plan: &ChangePlan, out: &mut impl Write) -> Result<()> {
             ("source_gone", Some(path)) => format!("source gone ({path})"),
             ("audio_changed", _) => "audio changed".into(),
             ("field_cleared", _) => "its source cleared a field an edit cannot clear".into(),
+            ("group_moved", _) => "its artist or album changed in a way an edit cannot make".into(),
             ("whole_library", _) => "whole library".into(),
             (cause, _) => cause.into(),
         };
@@ -120,6 +124,19 @@ pub(super) fn show(plan: &ChangePlan, out: &mut impl Write) -> Result<()> {
             )?;
         }
     }
+    let sent: std::collections::BTreeSet<&str> = plan
+        .additions
+        .iter()
+        .map(|a| a.relative_path.as_str())
+        .chain(plan.updates.iter().map(|u| u.relative_path.as_str()))
+        .collect();
+    let waiting: std::collections::BTreeSet<&str> = plan
+        .skipped
+        .iter()
+        .filter(|s| s.cause == crate::engine::planning::additive::SkipCause::GroupRules)
+        .map(|s| s.relative_path.as_str())
+        .collect();
+    super::write_album_artists(out, &plan.artists, &sent, &waiting)?;
     for skipped in &plan.skipped {
         writeln!(out, "SKIP {:?}: {}", skipped.relative_path, skipped.reason)?;
     }
@@ -235,6 +252,7 @@ pub(super) fn outcome(outcome: engine::ChangeApplyOutcome) -> Result<()> {
             removed,
             additions,
             updates,
+            ..
         } => (
             "completed",
             serde_json::json!({"removed": removed, "additions": additions, "updates": updates}),
@@ -284,11 +302,13 @@ fn outcome_line(outcome: engine::ChangeApplyOutcome) -> String {
             removed: 0,
             additions,
             updates,
+            ..
         } => format!("Plan applied: the sync added {additions} and updated {updates} as planned."),
         Outcome::Completed {
             removed,
             additions,
             updates,
+            ..
         } => format!(
             "Plan applied: {removed} track(s) removed in this run, then the sync added {additions} and updated {updates} as planned."
         ),

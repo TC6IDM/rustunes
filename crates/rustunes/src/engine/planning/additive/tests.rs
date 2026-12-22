@@ -1367,9 +1367,13 @@ fn saved_artwork_plan_recomputes_and_refuses_stale_skip_disclosure() {
         let snapshot = f.temp.0.join("snapshot");
         let journal = f.temp.0.join("absent-journal");
         fs::write(&file, serde_json::to_vec(&good).unwrap()).unwrap();
-        let rebuilt =
-            crate::engine::planning::saved_plan::load_read_only(&file, &snapshot, &journal)
-                .unwrap();
+        let rebuilt = crate::engine::planning::saved_plan::load_read_only(
+            &file,
+            &snapshot,
+            &journal,
+            &Default::default(),
+        )
+        .unwrap();
         assert_eq!(serde_json::to_value(rebuilt.plan).unwrap(), good);
         for variant in 0..3 {
             let mut stale = good.clone();
@@ -1386,10 +1390,14 @@ fn saved_artwork_plan_recomputes_and_refuses_stale_skip_disclosure() {
                 }
             }
             fs::write(&file, serde_json::to_vec(&stale).unwrap()).unwrap();
-            let error =
-                crate::engine::planning::saved_plan::load_read_only(&file, &snapshot, &journal)
-                    .err()
-                    .unwrap();
+            let error = crate::engine::planning::saved_plan::load_read_only(
+                &file,
+                &snapshot,
+                &journal,
+                &Default::default(),
+            )
+            .err()
+            .unwrap();
             assert!(
                 error.to_string().contains("saved plan differs"),
                 "{error:#}"
@@ -1456,6 +1464,7 @@ fn no_skip_artwork_plan_has_play_only_disclosure_and_saved_roundtrip() {
         &path,
         &f.temp.0.join("snapshot"),
         &f.temp.0.join("absent-journal"),
+        &Default::default(),
     )
     .unwrap();
     assert_eq!(serde_json::to_vec_pretty(&rebuilt.plan).unwrap(), bytes);
@@ -2802,6 +2811,7 @@ fn a_refused_flac_is_left_out_and_the_rest_of_its_album_goes_together() {
         code,
         reason,
         message,
+        ..
     } = &one.decision
     else {
         panic!("{}", serde_json::to_string(&one.decision).unwrap());
@@ -2948,7 +2958,7 @@ fn a_flac_the_flag_cannot_convert_is_skipped_without_holding_the_plan() {
         let plan = f.plan(&flac, true);
         let row = &plan.sources[0];
         assert!(
-            matches!(&row.decision, Decision::Skip { code, reason, message }
+            matches!(&row.decision, Decision::Skip { code, reason, message, .. }
                 if *code == "flac_conversion_refused" && message.contains(why)
                     && reason.contains(why) && !reason.contains("FFmpeg")),
             "{}",
@@ -3144,6 +3154,7 @@ fn a_saved_plan_keeps_its_artist_ids_so_apply_needs_no_lookup() {
         &path,
         &f.temp.0.join("snapshot"),
         &f.temp.0.join("absent-journal"),
+        &crate::engine::planning::artists::Settings::default(),
     )
     .unwrap();
     assert_eq!(serde_json::to_vec_pretty(&rebuilt.plan).unwrap(), bytes);
@@ -3230,4 +3241,734 @@ fn first_mp3_into_empty_library_claims_phone_made_album_artist() {
         "{}",
         serde_json::to_string(&row.decision).unwrap()
     );
+}
+
+#[test]
+fn an_albums_songs_are_sent_with_the_artist_they_share() {
+    use crate::engine::planning::artists::{AlbumArtistMode, Rule, Settings};
+    let f = ConvertedFlac::new();
+    let empty = Journal::create(&f.temp.0.join("empty-journal"), &f.scope).unwrap();
+    let root = f.temp.0.join("library");
+    fs::create_dir(&root).unwrap();
+    let album = ("ALBUM", "Zq Album");
+    /// File name, tone frequency and tags.
+    type Song<'a> = (&'a str, u32, &'a [(&'a str, &'a str)]);
+    let songs: [Song<'_>; 3] = [
+        (
+            "01 One.flac",
+            330,
+            &[("TITLE", "One"), ("ARTIST", "Zq Main & Zq Guest"), album],
+        ),
+        (
+            "02 Two.flac",
+            440,
+            &[("TITLE", "Two"), ("ARTIST", "Zq Main"), album],
+        ),
+        (
+            "03 Three.flac",
+            550,
+            &[
+                ("TITLE", "Three"),
+                ("ARTIST", "Zq Solo"),
+                ("ARTIST", "zq main"),
+                album,
+            ],
+        ),
+    ];
+    for (name, frequency, tags) in songs {
+        fs::write(root.join(name), tone_flac(&f.temp, frequency, tags)).unwrap();
+    }
+    let candidates: BTreeMap<_, _> = songs
+        .iter()
+        .zip(["ABCD", "ABCE", "ABCF"])
+        .zip([1010, 1020, 1030])
+        .map(|(((name, ..), file), id)| {
+            (
+                name.to_string(),
+                Candidate {
+                    ids: CandidateIds {
+                        track: id + 1,
+                        album: Some(id + 2),
+                        artist: Some(id + 3),
+                    },
+                    path: format!("iTunes_Control/Music/F39/{file}.m4a"),
+                },
+            )
+        })
+        .collect();
+    let plan_under = |settings: &Settings| {
+        let mut sources = inspect(&select(&root, &SelectionOptions::default()).unwrap()).unwrap();
+        sources.convert_flac = true;
+        sources.assign_credits(settings, None);
+        build(
+            &sources,
+            &f.catalog,
+            &f.index,
+            &f.identity,
+            Some(JournalEvidence {
+                journal: &empty,
+                identity: &f.scope,
+            }),
+            &candidates,
+        )
+        .unwrap()
+    };
+    let sent = |plan: &Plan| {
+        plan.sources
+            .iter()
+            .map(|row| {
+                assert!(
+                    matches!(row.decision, Decision::Add { .. }),
+                    "{}",
+                    row.relative_path
+                );
+                // A FLAC row holds its source, which projects with its
+                // credits.
+                let p = music_protocol::media::mpeg::projection::project(row.mp3.as_ref().unwrap())
+                    .unwrap();
+                (p.artist, p.album_artist)
+            })
+            .collect::<Vec<_>>()
+    };
+    let shared = plan_under(&Settings::default());
+    // Every track is filed under the one name they all list; a track that is
+    // by that artist alone needs no album artist.
+    assert_eq!(
+        sent(&shared),
+        [
+            ("Zq Main; Zq Guest".into(), Some("Zq Main".into())),
+            ("Zq Main".into(), None),
+            ("Zq Solo; zq main".into(), Some("Zq Main".into())),
+        ]
+    );
+    // One new album opened under one artist: the shared one.
+    let groups: Vec<_> = shared
+        .sources
+        .iter()
+        .map(|row| match &row.decision {
+            Decision::Add { album, artist, .. } => (
+                serde_json::to_value(album).unwrap()["id"].clone(),
+                serde_json::to_value(artist).unwrap()["id"].clone(),
+            ),
+            _ => unreachable!(),
+        })
+        .collect();
+    assert!(groups.windows(2).all(|w| w[0] == w[1]), "{groups:?}");
+    let line = serde_json::to_value(&shared.artists).unwrap();
+    assert_eq!(
+        line,
+        json!({"album_artist":"shared","separator":"; ","albums":[
+            {"album":"Zq Album","album_artist":"Zq Main","rule":"common","tracks":3,"moved":2,
+             "paths":["01 One.flac","02 Two.flac","03 Three.flac"]}]})
+    );
+    assert_eq!(shared.artists.albums[0].rule, Rule::Common);
+    // `tags`: each track as its tags say, the names still joined.
+    let tags = plan_under(&Settings {
+        album_artist: AlbumArtistMode::Tags,
+        separator: " & ".into(),
+    });
+    assert_eq!(
+        sent(&tags),
+        [
+            ("Zq Main & Zq Guest".into(), None),
+            ("Zq Main".into(), None),
+            ("Zq Solo & zq main".into(), None),
+        ]
+    );
+    assert!(tags.artists.albums.is_empty());
+}
+
+#[test]
+fn a_file_checked_alone_is_credited_as_a_push_of_it_alone_sends_it() {
+    use crate::engine::planning::artists::{AlbumArtistMode, Settings};
+    use crate::engine::planning::source_validation::inspect_credited;
+    let temp = Temp::new();
+    let path = temp.0.join("duet.flac");
+    fs::write(
+        &path,
+        tagged_flac(&[
+            ("TITLE", "Duet"),
+            ("ARTIST", "Zq Main"),
+            ("ARTIST", "Zq Guest"),
+            ("ALBUM", "Zq Album"),
+        ]),
+    )
+    .unwrap();
+    let projected = |settings: &Settings| {
+        let credits = SourceCollection::credits_alone(&path, settings);
+        let report = inspect_credited(&path, false, credits.as_ref());
+        assert!(
+            report.supported_by_current_profile,
+            "{}",
+            serde_json::to_string(&report.issues).unwrap()
+        );
+        let tags = report.projected_tags.unwrap();
+        (tags.artist, tags.album_artist, tags.effective_artist)
+    };
+    assert_eq!(
+        projected(&Settings::default()),
+        (
+            "Zq Main; Zq Guest".into(),
+            Some("Zq Main".into()),
+            "Zq Main".into()
+        )
+    );
+    assert_eq!(
+        projected(&Settings {
+            album_artist: AlbumArtistMode::Tags,
+            separator: " & ".into(),
+        }),
+        (
+            "Zq Main & Zq Guest".into(),
+            None,
+            "Zq Main & Zq Guest".into()
+        )
+    );
+    // A file whose tags cannot be read has no credits; the check says why.
+    let missing = temp.0.join("missing.flac");
+    assert!(SourceCollection::credits_alone(&missing, &Settings::default()).is_none());
+}
+
+#[test]
+fn zero_name_artist_tags_are_refused_across_alac_and_other_formats() {
+    use crate::engine::planning::artists::Settings;
+    use crate::engine::planning::source_validation::inspect_credited;
+    use lofty::{
+        config::{ParseOptions, WriteOptions},
+        file::AudioFile,
+        mp4::{Atom, AtomData, AtomIdent, Mp4File},
+    };
+    let temp = Temp::new();
+    let settings = Settings::default();
+    let with_alac_artist = |artist: &str| {
+        let mut file = std::io::Cursor::new(fs::read(fixture()).unwrap());
+        let mut mp4 = Mp4File::read_from(&mut file, ParseOptions::default()).unwrap();
+        mp4.ilst_mut().unwrap().replace_atom(Atom::new(
+            AtomIdent::Fourcc(*b"\xa9ART"),
+            AtomData::UTF8(artist.into()),
+        ));
+        mp4.save_to(&mut file, WriteOptions::default()).unwrap();
+        file.into_inner()
+    };
+    let cases: &[(&str, &[&str])] = &[
+        ("whitespace", &["   "]),
+        ("semicolon", &["; "]),
+        ("ampersand", &[" & "]),
+        ("comma", &[","]),
+        ("empty_feat", &[" (feat.  )"]),
+        ("flac_multi_punct", &[",", "; "]),
+    ];
+    let root = temp.0.join("library");
+    fs::create_dir_all(&root).unwrap();
+    for (label, values) in cases {
+        // Non-ALAC (FLAC), single and multi-value.
+        let mut flac_tags = vec![("TITLE", "Song"), ("ALBUM", "Album")];
+        for v in *values {
+            flac_tags.push(("ARTIST", v));
+        }
+        let flac_path = root.join(format!("{label}.flac"));
+        fs::write(&flac_path, tagged_flac(&flac_tags)).unwrap();
+        let credits = SourceCollection::credits_alone(&flac_path, &settings);
+        let report = inspect_credited(&flac_path, false, credits.as_ref());
+        assert!(
+            !report.supported_by_current_profile,
+            "FLAC {label} should be refused: {}",
+            serde_json::to_string(&report.issues).unwrap()
+        );
+        assert!(
+            report.projected_tags.is_none(),
+            "FLAC {label} should not project raw artist tags"
+        );
+        // ALAC (single-value cases).
+        if values.len() == 1 {
+            let alac_path = root.join(format!("{label}.m4a"));
+            fs::write(&alac_path, with_alac_artist(values[0])).unwrap();
+            let credits = SourceCollection::credits_alone(&alac_path, &settings);
+            let report = inspect_credited(&alac_path, false, credits.as_ref());
+            assert!(
+                !report.supported_by_current_profile,
+                "ALAC {label} should be refused: {}",
+                serde_json::to_string(&report.issues).unwrap()
+            );
+            assert!(
+                report.projected_tags.is_none(),
+                "ALAC {label} should not project raw artist tags"
+            );
+        }
+    }
+    // Planning with `assign_credits` (and round-tripping through
+    // `assigned_credits` / `apply_assigned_credits`) also refuses every
+    // zero-name track instead of falling back to raw-tag projection.
+    let mut sources = inspect(&select(&root, &SelectionOptions::default()).unwrap()).unwrap();
+    sources.convert_flac = true;
+    sources.assign_credits(&settings, None);
+    let assigned = sources.assigned_credits();
+    sources.apply_assigned_credits(&settings, &assigned);
+    let f = OwnedMpeg::new();
+    let empty = Journal::create(&temp.0.join("journal"), &f.scope).unwrap();
+    let plan = build(
+        &sources,
+        &f.catalog,
+        &f.index,
+        &f.identity,
+        Some(JournalEvidence {
+            journal: &empty,
+            identity: &f.scope,
+        }),
+        &BTreeMap::new(),
+    )
+    .unwrap();
+    assert!(!plan.sources.is_empty());
+    for row in &plan.sources {
+        assert!(
+            !matches!(row.decision, Decision::Add { .. }),
+            "{} must be refused, got {}",
+            row.relative_path,
+            serde_json::to_string(&row.decision).unwrap()
+        );
+    }
+    assert!(plan.artists.albums.is_empty());
+}
+
+#[test]
+fn an_owned_mp3_the_phone_holds_unchanged_follows_new_artist_credits() {
+    use music_protocol::media::credits::Credits;
+    let f = OwnedMpeg::new();
+    let root = f.temp.0.join("source");
+    fs::write(root.join("owned.mp3"), &f.inserted).unwrap();
+    let plan_with = |album_artist: Option<&str>, add_only| {
+        let mut sources = inspect(&select(&root, &SelectionOptions::default()).unwrap()).unwrap();
+        sources.mp3_tracks[0].source.credits = Some(Credits {
+            artist: OWNED_TAGS[1].1.into(),
+            sort_artist: None,
+            album_artist: album_artist.map(str::to_owned),
+            sort_album_artist: None,
+        });
+        build_with_policy(
+            &sources,
+            &f.catalog,
+            &f.index,
+            &f.identity,
+            Some(JournalEvidence {
+                journal: &f.journal,
+                identity: &f.scope,
+            }),
+            &BTreeMap::new(),
+            add_only,
+        )
+        .unwrap()
+    };
+    // Credits the catalogue already shows: the full-file match, kept.
+    let same = plan_with(None, false);
+    let row = &same.sources[0];
+    assert!(matches!(row.decision, Decision::Keep));
+    assert_eq!(
+        row.matches[0].match_basis,
+        Some("full_file_equality_with_mpeg_layout")
+    );
+    // An album artist the settings now give it: an Update bound to the file
+    // that was sent, as for a retagged source.
+    let moved = plan_with(Some("Synthetic Band"), false);
+    let row = &moved.sources[0];
+    let Decision::Update { changes, .. } = &row.decision else {
+        panic!("{}", serde_json::to_string(&row.decision).unwrap());
+    };
+    assert!(
+        changes.iter().any(|c| c.field == "album_artist"),
+        "{}",
+        serde_json::to_string(changes).unwrap()
+    );
+    assert_eq!(row.matches.len(), 1);
+    assert_eq!(
+        row.matches[0].match_basis,
+        Some("owned_mpeg_frame_identity")
+    );
+    assert_eq!(
+        row.projected.as_ref().unwrap().album_artist.as_deref(),
+        Some("Synthetic Band")
+    );
+    let updates = crate::engine::execution::metadata_batch::source_updates(&moved).unwrap();
+    assert!(matches!(
+        updates[..],
+        [crate::engine::execution::metadata_batch::SourceUpdate {
+            audio: crate::engine::execution::metadata_batch::UpdatedAudio::Mpeg(file),
+            ..
+        }] if file == <[u8; 32]>::from(Sha256::digest(&f.inserted))
+    ));
+    // Add-only keeps the catalogue as it is.
+    let kept = plan_with(Some("Synthetic Band"), true);
+    assert!(matches!(kept.sources[0].decision, Decision::Keep));
+    assert_eq!(
+        kept.sources[0].matches[0].match_basis,
+        Some("full_file_equality_with_mpeg_layout")
+    );
+}
+
+#[test]
+fn an_album_without_a_cover_has_one_member_send_its_cover_again() {
+    // Album 31 has no cover, 32 a cached one, 33 a registration with no
+    // cached image, 34 none but only members that cannot send one.
+    let item = |pid: i64, album: i64, track: i64| {
+        let artist = if album == 32 { 22 } else { 21 };
+        format!(
+            "INSERT INTO item VALUES({pid},8,{album},{artist},41,61,71,51,0,{track},1,0,100);
+             INSERT INTO item_extra VALUES({pid},'T{pid}','T{pid}.m4a',147004.0,12345,10,0,2026,NULL,0,0,'T{pid}',NULL);
+             INSERT INTO item_store VALUES({pid},-{pid});
+             INSERT INTO item_state VALUES({pid},0,1,1,1);
+             INSERT INTO item_stats VALUES({pid},0,0,0,0,0,0,0,0);"
+        )
+    };
+    let catalog = music_protocol::test_support::catalogue::modified_collection_catalog(
+        12,
+        &[
+            "INSERT INTO album VALUES(33,-33,'Dangling Album',21,0,NULL);
+             INSERT INTO album VALUES(34,-34,'Unsendable Album',21,0,NULL);
+             INSERT INTO artwork_token VALUES(32,'500',300,6,4,0);
+             INSERT INTO artwork VALUES('500',300,6,0,'ab/00000000000000000000000000000000000000');
+             INSERT INTO artwork_token VALUES(33,'600',300,6,4,0);"
+                .to_owned(),
+            item(2, 31, 2),
+            item(3, 32, 1),
+            item(4, 33, 1),
+            item(5, 34, 1),
+            item(6, 34, 2),
+        ]
+        .concat(),
+    );
+    let proven = || ArtworkDecision::VerifiedJournalMatch {
+        sha256: "aa".into(),
+        bytes: 900,
+        cache_id: 700,
+    };
+    let row = |pid: u64, ownership: &'static str, decision: Decision| SourceDecision {
+        relative_path: format!("{pid}.m4a"),
+        managed_audio_replacement: None,
+        source_file_bytes: None,
+        source_file_sha256: None,
+        encoded_audio_sha256: None,
+        projected: None,
+        mp3: None,
+        mp3_insertion: None,
+        convert_flac: false,
+        apple_music_artist_id: None,
+        validation_issues: Vec::new(),
+        matches: vec![ExistingMatch {
+            track_id: format!("{:016x}", pid.wrapping_neg()),
+            wire_id: format!("{:016x}", pid.wrapping_neg()),
+            path: format!("iTunes_Control/Music/F39/T{pid}.m4a"),
+            codec: "alac",
+            encoded_audio_equal: true,
+            full_container_equal: true,
+            match_basis: None,
+            ownership,
+            catalog_differences: vec![],
+            canonicalized_fields: vec![],
+            device_file_sha256: None,
+        }],
+        artwork: proven(),
+        native_composer: None,
+        decision,
+    };
+    let mut rows = vec![
+        row(1, "inserted_by_us", Decision::Keep),
+        row(2, "inserted_by_us", Decision::Keep),
+        row(3, "inserted_by_us", Decision::Keep),
+        row(4, "inserted_by_us", Decision::Keep),
+        row(5, "unowned", Decision::Keep),
+        row(
+            6,
+            "inserted_by_us",
+            Decision::Update {
+                track_id: format!("{:016x}", 6u64.wrapping_neg()),
+                changes: vec![],
+            },
+        ),
+    ];
+    super::album_covers::assign(&mut rows, &catalog).unwrap();
+    let chosen: Vec<_> = rows
+        .iter()
+        .filter_map(|r| match &r.artwork {
+            ArtworkDecision::AlbumCoverMissing {
+                album_id,
+                cache_id: 700,
+                bytes: 900,
+                ..
+            } => Some((r.relative_path.as_str(), album_id.as_str())),
+            _ => None,
+        })
+        .collect();
+    // The lowest track number of album 31, and 33's only member.
+    assert_eq!(
+        chosen,
+        [
+            ("2.m4a", format!("{:016x}", 31u64.wrapping_neg()).as_str()),
+            ("4.m4a", format!("{:016x}", 33u64.wrapping_neg()).as_str()),
+        ]
+    );
+    assert_eq!(rows[1].album_cover(), Some(900));
+    assert_eq!(rows[1].cover_resent(false), None);
+    assert_eq!(rows[0].album_cover(), None);
+}
+
+#[test]
+fn changed_replacement_adding_sync_keeps_full_album_credits_without_a_phone_album() {
+    use crate::engine::{Config, DeviceConfig, Engine, PlanRequest, ReplaceKind};
+    use std::sync::{Arc, atomic::AtomicBool};
+
+    // Snapshot has no matching "Zq Album" under "Zq Main" on the phone.
+    let f = DisclosureFixture::new(0, 0, false);
+    let library = f.temp.0.join("replace-library");
+    fs::create_dir(&library).unwrap();
+    let album = ("ALBUM", "Zq Album");
+    fs::write(
+        library.join("01 Main.flac"),
+        tone_flac(
+            &f.temp,
+            330,
+            &[("TITLE", "One"), ("ARTIST", "Zq Main"), album],
+        ),
+    )
+    .unwrap();
+    fs::write(
+        library.join("02 Guest.flac"),
+        tone_flac(
+            &f.temp,
+            440,
+            &[("TITLE", "Two"), ("ARTIST", "Zq Guest; Zq Main"), album],
+        ),
+    )
+    .unwrap();
+
+    let engine = Engine::quiet(Config {
+        device: DeviceConfig::default(),
+        deadline: None,
+        cancelled: Arc::new(AtomicBool::new(false)),
+        artists: || Ok(Default::default()),
+    });
+    let full = SelectionOptions::default();
+    let replaced = vec!["02 Guest.flac".to_owned()];
+    let snapshot = f.temp.0.join("snapshot");
+    let journal = f.temp.0.join("empty-journal");
+    let lib_id = music_protocol::catalogue::identity::parse(&f.snapshot.raw_preferences).unwrap();
+    let identity =
+        Identity::for_saved_device(f.snapshot.identity.device_identifier_sha256, &lib_id).unwrap();
+    let _empty = Journal::create(&journal, &identity).unwrap();
+
+    // In isolation (the old bug), the narrowed add-only plan files the replaced
+    // track under its first-listed artist "Zq Guest" instead of "Zq Main".
+    let narrowed_only = SelectionOptions {
+        include: replaced.iter().cloned().collect(),
+        ..full.clone()
+    };
+    let convert = crate::engine::PlanOptions {
+        convert_flac: true,
+        ..Default::default()
+    };
+    let isolated = engine
+        .plan(PlanRequest {
+            source: &library,
+            snapshot: &snapshot,
+            journal: Some(&journal),
+            output: None,
+            selection: &narrowed_only,
+            add_only: true,
+            plan_options: &convert,
+        })
+        .unwrap();
+    assert_eq!(isolated.plan.sources.len(), 1);
+    let isolated_p = music_protocol::media::mpeg::projection::project(
+        isolated.plan.sources[0].mp3.as_ref().unwrap(),
+    )
+    .unwrap();
+    assert_eq!(isolated_p.album_artist.as_deref(), Some("Zq Guest"));
+
+    // With full-library album context, the narrowed adding sync adds only the
+    // replaced track and files it under the library album's shared "Zq Main".
+    let (selection, adding_engine) = crate::engine::execution::replace::adding_context(
+        ReplaceKind::Changed,
+        &library,
+        &full,
+        &replaced,
+        &engine,
+    )
+    .unwrap();
+    let plan_path = f.temp.0.join("replace-adding-plan.json");
+    let report = adding_engine
+        .plan(PlanRequest {
+            source: &library,
+            snapshot: &snapshot,
+            journal: Some(&journal),
+            output: Some(&plan_path),
+            selection: &selection,
+            add_only: true,
+            plan_options: &convert,
+        })
+        .unwrap();
+    assert_eq!(
+        report.additions,
+        1,
+        "{}",
+        serde_json::to_string_pretty(&report.plan.sources[0]).unwrap()
+    );
+    assert_eq!(report.plan.sources.len(), 1);
+    assert_eq!(report.plan.sources[0].relative_path, "02 Guest.flac");
+    let projected = music_protocol::media::mpeg::projection::project(
+        report.plan.sources[0].mp3.as_ref().unwrap(),
+    )
+    .unwrap();
+    assert_eq!(projected.artist, "Zq Guest; Zq Main");
+    assert_eq!(projected.album_artist.as_deref(), Some("Zq Main"));
+
+    // Saved-plan expectation reload with the same carried credits reconstructs
+    // the plan identically.
+    let reloaded = crate::engine::planning::saved_plan::load_sync_expectations(
+        &plan_path,
+        &snapshot,
+        &journal,
+        &Default::default(),
+        adding_engine.assigned_credits(),
+    )
+    .unwrap();
+    assert_eq!(reloaded.sources.mp3_tracks.len(), 1);
+    assert_eq!(
+        reloaded.sources.mp3_tracks[0]
+            .source
+            .credits
+            .as_ref()
+            .and_then(|c| c.album_artist.as_deref()),
+        Some("Zq Main")
+    );
+}
+
+#[test]
+fn artists_plan_merges_case_variant_tag_and_moving_tracks_under_chosen_spelling() {
+    use crate::engine::planning::artists::{Rule, Settings};
+    let f = ConvertedFlac::new();
+    let root = f.temp.0.join("case-artists");
+    fs::create_dir(&root).unwrap();
+    let album = ("ALBUM", "Zq Album");
+    // Path order sees `01 Tagged.flac` (track 2, Rule::Tag "ZQ MAIN") before
+    // `02 Moving.flac` (track 1, Rule::Common "Zq Main"); both must land in one
+    // bucket using the moving track's chosen spelling ("Zq Main").
+    fs::write(
+        root.join("01 Tagged.flac"),
+        tone_flac(
+            &f.temp,
+            330,
+            &[
+                ("TITLE", "Two"),
+                ("TRACKNUMBER", "2"),
+                ("ARTIST", "Zq Main"),
+                ("ALBUMARTIST", "ZQ MAIN"),
+                album,
+            ],
+        ),
+    )
+    .unwrap();
+    fs::write(
+        root.join("02 Moving.flac"),
+        tone_flac(
+            &f.temp,
+            440,
+            &[
+                ("TITLE", "One"),
+                ("TRACKNUMBER", "1"),
+                ("ARTIST", "Zq Main & Zq Guest"),
+                album,
+            ],
+        ),
+    )
+    .unwrap();
+    let mut sources = inspect(&select(&root, &SelectionOptions::default()).unwrap()).unwrap();
+    sources.assign_credits(&Settings::default(), None);
+    let plan = ArtistsPlan::of(&sources);
+    assert_eq!(plan.albums.len(), 1);
+    let line = &plan.albums[0];
+    assert_eq!(line.album, "Zq Album");
+    assert_eq!(line.album_artist, "Zq Main");
+    assert_eq!(line.rule, Rule::Common);
+    assert_eq!(line.tracks, 2);
+    assert_eq!(line.moved, 1);
+    assert_eq!(line.paths, ["01 Tagged.flac", "02 Moving.flac"]);
+    assert_eq!(line.moved_paths, ["02 Moving.flac"]);
+}
+
+#[test]
+fn artists_plan_excludes_compilation_tracks() {
+    use crate::engine::planning::artists::{Rule, Settings};
+    use lofty::{
+        config::{ParseOptions, WriteOptions},
+        file::AudioFile,
+        mp4::{Atom, AtomData, AtomIdent, Mp4File},
+    };
+    let f = ConvertedFlac::new();
+    let root = f.temp.0.join("compilation-artists");
+    fs::create_dir(&root).unwrap();
+    // Moving non-compilation track filed under "Zq Main" on "Zq Album".
+    fs::write(
+        root.join("01 Moving.flac"),
+        tone_flac(
+            &f.temp,
+            440,
+            &[
+                ("TITLE", "One"),
+                ("TRACKNUMBER", "1"),
+                ("ARTIST", "Zq Main & Zq Guest"),
+                ("ALBUM", "Zq Album"),
+            ],
+        ),
+    )
+    .unwrap();
+    // FLAC compilation track sharing (album_key, fold(filed_under)).
+    fs::write(
+        root.join("02 CompFlac.flac"),
+        tone_flac(
+            &f.temp,
+            330,
+            &[
+                ("TITLE", "Two"),
+                ("TRACKNUMBER", "2"),
+                ("ARTIST", "Zq Main"),
+                ("ALBUM", "Zq Album"),
+                ("COMPILATION", "1"),
+            ],
+        ),
+    )
+    .unwrap();
+    // ALAC compilation track sharing (album_key, fold(filed_under)).
+    let mut file = std::io::Cursor::new(fs::read(fixture()).unwrap());
+    let mut mp4 = Mp4File::read_from(&mut file, ParseOptions::default()).unwrap();
+    let ilst = mp4.ilst_mut().unwrap();
+    ilst.replace_atom(Atom::new(
+        AtomIdent::Fourcc(*b"\xa9alb"),
+        AtomData::UTF8("Zq Album".into()),
+    ));
+    ilst.replace_atom(Atom::new(
+        AtomIdent::Fourcc(*b"\xa9ART"),
+        AtomData::UTF8("Zq Main".into()),
+    ));
+    ilst.replace_atom(Atom::new(
+        AtomIdent::Fourcc(*b"aART"),
+        AtomData::UTF8("Zq Main".into()),
+    ));
+    ilst.replace_atom(Atom::new(AtomIdent::Fourcc(*b"cpil"), AtomData::Bool(true)));
+    mp4.save_to(&mut file, WriteOptions::default()).unwrap();
+    fs::write(root.join("03 CompAlac.m4a"), file.into_inner()).unwrap();
+
+    let mut sources = inspect(&select(&root, &SelectionOptions::default()).unwrap()).unwrap();
+    assert_eq!(sources.tracks.len(), 1);
+    assert_eq!(sources.tracks[0].metadata.compilation, Some(true));
+    assert_eq!(sources.mp3_tracks.len(), 2);
+    sources.assign_credits(&Settings::default(), None);
+
+    let plan = ArtistsPlan::of(&sources);
+    assert_eq!(plan.albums.len(), 1);
+    let line = &plan.albums[0];
+    assert_eq!(line.album, "Zq Album");
+    assert_eq!(line.album_artist, "Zq Main");
+    assert_eq!(line.rule, Rule::Common);
+    assert_eq!(line.tracks, 1);
+    assert_eq!(line.moved, 1);
+    assert_eq!(line.paths, ["01 Moving.flac"]);
+    assert_eq!(line.moved_paths, ["01 Moving.flac"]);
 }

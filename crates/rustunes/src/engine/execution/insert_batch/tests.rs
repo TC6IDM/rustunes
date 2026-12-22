@@ -41,7 +41,7 @@ fn member(name: &str, album: u64, cover: Option<Cover>, keep_album_image: bool) 
         relative_path: name.into(),
         audio: Audio::Alac {
             fingerprint: music_protocol::media::fingerprint::read(&source).unwrap(),
-            metadata: metadata::read(&source).unwrap(),
+            metadata: music_protocol::media::metadata::read(&source).unwrap(),
         },
         source,
         track: 1,

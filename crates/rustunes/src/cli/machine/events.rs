@@ -170,6 +170,13 @@ pub(crate) fn event(event: &Event<'_>) -> Result<()> {
             tally().insert = None;
             notice("sync_resuming", Warning, line()?, json!({"reason": reason}))
         }
+        Event::AlbumCoversFollowing => notice("album_covers_following", Info, line()?, json!({})),
+        Event::AlbumCoversWaiting(error) => notice(
+            "album_covers_waiting",
+            if error.is_some() { Warning } else { Info },
+            line()?,
+            json!({"error": error}),
+        ),
         Event::EarlierSettled { kind, id, state } => match *kind {
             "attempt" => notice(
                 "earlier_attempt_settled",
@@ -790,6 +797,7 @@ pub(crate) fn sync_json(result: &SyncResult) -> Value {
         "existing_unmanaged_covers_unverified": result.existing_unmanaged_covers_unverified,
         "metadata_updates_verified": result.metadata_updates_verified,
         "covers_left_out": result.covers_left_out,
+        "album_covers_waiting": result.album_covers_waiting,
         "skipped": result.skipped,
         "skipped_count": result.skipped.len(),
         "message": crate::cli::progress::finished(result).join("\n"),

@@ -298,6 +298,7 @@ fn the_sync_report_lists_each_file_left_out_and_when() {
             "existing_unmanaged_covers_unverified",
             "metadata_updates_verified",
             "covers_left_out",
+            "album_covers_waiting",
             "skipped",
             "skipped_count",
             "message",

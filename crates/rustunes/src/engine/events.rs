@@ -45,6 +45,14 @@ pub enum Event<'a> {
     /// An insert batch was cut short and undone, for the given reason; a fresh
     /// sync adds the rest.
     SyncResuming(&'a str),
+    /// The sync's edits moved tracks into other albums: a fresh pass sends
+    /// covers to those that show none.
+    AlbumCoversFollowing,
+    /// Albums the sync's edits moved tracks into may still show no cover;
+    /// the next sync sends their covers. Why, when a pass that would have
+    /// sent them failed or was held; `None` when a saved plan's run (`apply`)
+    /// sends only what it lists.
+    AlbumCoversWaiting(Option<&'a str>),
     /// Work an earlier run left unfinished, settled from the phone before
     /// this run went on, as `resume` would; nothing was sent again. `kind` is
     /// `removal` (a session's, through its insert half), `insert` or

@@ -558,8 +558,15 @@ fn prune_target(
             // never decoded equivalence or proof of source absence.
             let audio = &source.source.fingerprint.audio;
             let ms = audio.coded_samples * 1000 / u64::from(audio.sample_rate);
+            let credited: Vec<String> = source
+                .source
+                .credits
+                .iter()
+                .map(|c| c.artist.clone())
+                .collect();
             name(&m.title, &track.metadata.title)
                 && (name(&m.artist, &track.metadata.artist)
+                    || name(&credited, &track.metadata.artist)
                     || name(&m.album, &track.metadata.album))
                 && ms.abs_diff(u64::from(track.metadata.total_time_ms)) <= 1000
         })
@@ -660,8 +667,11 @@ fn plausible(source: &SourceTrack, track: &Track) -> bool {
         .duration_ticks
         .checked_mul(1000)
         .and_then(|n| n.checked_div(u64::from(source.fingerprint.audio.timescale)));
+    let credited: Vec<String> = m.credits().iter().map(|c| c.artist.clone()).collect();
     name(&m.title, &track.metadata.title)
-        && (name(&m.artist, &track.metadata.artist) || name(&m.album, &track.metadata.album))
+        && (name(&m.artist, &track.metadata.artist)
+            || name(&credited, &track.metadata.artist)
+            || name(&m.album, &track.metadata.album))
         && duration.is_some_and(|n| n.abs_diff(u64::from(track.metadata.total_time_ms)) <= 1000)
 }
 

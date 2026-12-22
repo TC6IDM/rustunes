@@ -330,6 +330,42 @@ rustunes recognises a track by its **audio**, not its tags or file name:
 - A file whose **audio changed** at the same path is skipped and the old track
   kept. Run `rustunes sync --replace-changed` to replace it.
 
+### Artists and album artists
+
+The phone lists each album, and each entry under Artists, under one artist:
+the album artist. rustunes sends the songs of an album with the artist they
+all share, so a song with a guest doesn't become an album and an artist of its
+own. Each song still shows all its artists.
+
+- Names are split where your tags join them (`;`, `/`, `&`, `feat.`, `ft.`,
+  `featuring`, ` x `) and sent joined with `; `: "Artist A & Artist B" is sent
+  as "Artist A; Artist B". "Zq/Zr" stays one name.
+- An album's songs go under the one artist they all list. An album-artist tag
+  naming one artist is kept. When the songs share no artist, each goes under
+  the first artist it lists.
+- An album is the songs with the same album name that share an artist, so two
+  albums called "Greatest Hits" by different artists stay apart. Album names
+  are compared ignoring case only when both are plain ASCII.
+- `push` adds an album's songs to the same album already on the phone when
+  every one of them lists that album's artist.
+- Compilations keep their album-artist tag.
+- A name that contains one of these separators is split too: a duo tagged
+  "Zq A & Zq B" on every song of its album goes under "Zq A". Names are
+  compared ignoring case, but letters like "ß" and "SS" count as different.
+
+Your files are never changed. The plan lists each album whose artist this
+sets. To change it:
+
+```bash
+rustunes config album-artist tags        # use each file's album-artist tag instead
+rustunes config album-artist shared      # back to the default
+rustunes config artist-separator ", "    # join names with ", " instead of "; "
+```
+
+Songs already on the phone change at the next `sync`. The phone can't move a
+few of them in place; the plan lists those, and `rustunes sync
+--replace-changed` replaces them (their play counts are lost).
+
 ### Files rustunes can't send
 
 A file the phone can't take, such as an unsupported format or a tag the phone
@@ -383,7 +419,7 @@ describes each in full. The sections below cover every command and flag.
 
 | Task | Commands |
 | --- | --- |
-| [Sync](#sync) | `sync`, `push`, `pull`, `init`, `config library`, `config convert-flac` |
+| [Sync](#sync) | `sync`, `push`, `pull`, `init`, `config library`, `config convert-flac`, `config album-artist`, `config artist-separator` |
 | [Artist pictures](#artist-pictures) | `config link-artists`, `config store-country`, `config artist-link` |
 | [Remove tracks](#removing-tracks) | `delete`, `prune`, `clear` |
 | [Edit tracks on the phone](#editing-tracks-on-the-phone) | `metadata set`, `metadata plan`, `artwork` |
@@ -438,7 +474,10 @@ Several commands take the same options. They mean the same thing everywhere.
 
 Mirror the library folder onto the phone: send new tracks, update changed tags
 and covers, and remove the tracks rustunes sent whose file has left the
-library (listed and confirmed first).
+library (listed and confirmed first). An album the phone shows without a
+cover, as one does after changed tags move songs into a new album, gets the
+cover of one of its ALAC songs again, in the same run. If that can't be done
+the sync says so, and the next `sync` sends it.
 
 | Option | What it does |
 | --- | --- |
@@ -567,6 +606,25 @@ else if it is missing.
 
 This setting replaces the `--flac-to-alac` option of earlier versions, which
 is now refused.
+
+#### `rustunes config album-artist [shared|tags]`
+
+Choose the artist songs are listed under (see
+[Artists and album artists](#artists-and-album-artists)). `shared`, the
+default, lists an album's songs under the one artist they all share; `tags`
+uses each file's album-artist tag, or all its artists without one. Without a
+value, print the current one.
+
+#### `rustunes config artist-separator [TEXT]`
+
+Set the text placed between a song's artists, `; ` by default. It must contain
+a space and no letter or digit, so it never matches inside a name: `", "` or
+`" & "` work, `" and "` or `"/"` don't. Quote it with its spaces:
+`rustunes config artist-separator ", "`. Without `TEXT`, print the current
+one.
+
+A plan remembers both settings. A saved plan made before either changed is
+refused; make a new one.
 
 ### Artist pictures
 
@@ -723,6 +781,7 @@ result to a new file.
 
 Send the cover embedded in `FILE` to its track on the phone, and verify it. The
 track is found by the file's audio and must be one rustunes already verified.
+A cover the track already has is not sent again, unless its album shows none.
 `--dry-run` reports what it would change without writing; `--host-name NAME`
 as for `sync`.
 
@@ -823,7 +882,7 @@ rustunes scan ~/Music --recursive     # the whole folder, with duplicates
 
 | Command | What it does | Options |
 | --- | --- | --- |
-| `validate FILE` | Check a file against what the phone accepts: the profile it fits, the tags and the cover it would send, or why it would be skipped. | `--json`; `--decode` fully decodes the audio with FFmpeg (120-second limit) |
+| `validate FILE` | Check a file against what the phone accepts: the profile it fits, the tags and the cover it would send, or why it would be skipped. It works offline, so its artists are those a `push` of this file alone would send, without the rest of its album. | `--json`; `--decode` fully decodes the audio with FFmpeg (120-second limit) |
 | `inspect FILE` | Show everything rustunes reads from a file. | `--json` |
 | `scan PATH` | Scan a folder: which files would be selected, which are excluded, and duplicates. | `--recursive`, `--include PATH`, `--exclude PATH`, `--json`; `--selection-only` lists paths and exclusions without reading the audio or tags |
 
@@ -868,6 +927,9 @@ is off by then.
 Apply a saved plan. `apply` rebuilds the plan from the same inputs and refuses
 if it differs. It then plans again from the phone's current state, requires
 the same additions, updates and removals, and sends them as `sync` would.
+It sends only what the plan lists: when its tag changes move songs into
+another album, it says so, and the next `rustunes sync` gives those albums
+their covers.
 
 | Option | What it does |
 | --- | --- |

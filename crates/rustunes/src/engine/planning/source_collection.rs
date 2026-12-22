@@ -10,8 +10,12 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 
+use music_protocol::catalogue::sqlite::Catalog;
+use music_protocol::media::credits::Credits;
 use music_protocol::media::fingerprint;
 use music_protocol::media::metadata;
+
+use super::artists;
 
 const MAX_ENTRIES: usize = 10_000;
 const MAX_FILES: usize = 4096;
@@ -432,6 +436,13 @@ pub struct SourceCollection {
     /// songs of each send (`artist_links`). Inspection leaves it empty; the
     /// request sets it.
     pub apple_music_artist_ids: super::ArtistIds,
+    /// How artists are sent: the settings `assign_credits` chose each
+    /// source's credits under, the defaults until then.
+    pub artists: artists::Settings,
+    /// The album-artist rule that files each source under its album artist,
+    /// by relative path, where its tags alone did not decide
+    /// (`assign_credits`).
+    pub credit_rules: BTreeMap<String, artists::Rule>,
 }
 
 impl SourceCollection {
@@ -474,6 +485,154 @@ impl SourceCollection {
         Ok(())
     }
 
+    /// The artist fields `path` is sent with when it is sent alone, as `push
+    /// FILE` sends it to a phone without its album: the album is the file
+    /// itself. Returns `Some(Credits::empty())` when the file is readable but
+    /// names no artist (so projection refuses it rather than falling back to
+    /// raw tags), and `None` only when its tags cannot be read.
+    pub(crate) fn credits_alone(path: &Path, settings: &artists::Settings) -> Option<Credits> {
+        let name = path.to_string_lossy();
+        let assigned = if let Ok(m) = metadata::read(path) {
+            artists::assign(&[artists::TrackTags::alac(&m, &name)], &[], settings)
+        } else {
+            let source = music_protocol::media::mpeg::read(path).ok()?;
+            artists::assign(&[artists::TrackTags::other(&source, &name)], &[], settings)
+        };
+        Some(
+            assigned
+                .into_iter()
+                .next()
+                .flatten()
+                .map(|a| a.credits)
+                .unwrap_or_else(Credits::empty),
+        )
+    }
+
+    /// Choose every source's artist fields under `settings`
+    /// (`artists::assign`): the names of each credit joined with the
+    /// separator, and an album artist per album. `phone` is the catalogue a
+    /// run that adds to the phone's library adds to (`push`, `plan --add-only`,
+    /// `plan --add-remove`): a track it sends may join an album already there. A run
+    /// that sends the whole library passes none. A file read again later
+    /// takes the credits chosen here (`reread_alac`, `reread_other`).
+    pub(crate) fn assign_credits(&mut self, settings: &artists::Settings, phone: Option<&Catalog>) {
+        self.assign_credits_excluding(settings, phone, &BTreeSet::new());
+    }
+
+    /// Like [`assign_credits`], excluding `excluding` track PIDs (slated for
+    /// removal before adding) from the phone's existing albums so
+    /// `Rule::PhoneAlbum` reflects post-removal album state.
+    pub(crate) fn assign_credits_excluding(
+        &mut self,
+        settings: &artists::Settings,
+        phone: Option<&Catalog>,
+        excluding: &BTreeSet<u64>,
+    ) {
+        let existing: Vec<(String, String)> = phone
+            .map(|catalog| existing_phone_albums(catalog, excluding))
+            .unwrap_or_default();
+        let existing: Vec<artists::ExistingAlbum<'_>> = existing
+            .iter()
+            .map(|(album, artist)| artists::ExistingAlbum {
+                album,
+                album_artist: artist,
+            })
+            .collect();
+        let tracks: Vec<artists::TrackTags<'_>> = self
+            .tracks
+            .iter()
+            .map(|t| artists::TrackTags::alac(&t.metadata, &t.relative_path))
+            .chain(
+                self.mp3_tracks
+                    .iter()
+                    .map(|t| artists::TrackTags::other(&t.source, &t.relative_path)),
+            )
+            .collect();
+        let assigned = artists::assign(&tracks, &existing, settings);
+        drop(tracks);
+        let mut rules = BTreeMap::new();
+        let (alac, other) = assigned.split_at(self.tracks.len());
+        for (track, assigned) in self.tracks.iter_mut().zip(alac) {
+            if let Some(rule) = assigned.as_ref().and_then(|a| a.rule) {
+                rules.insert(track.relative_path.clone(), rule);
+            }
+            let credits = assigned
+                .as_ref()
+                .map(|a| a.credits.clone())
+                .unwrap_or_else(Credits::empty);
+            track.metadata.set_credits(Some(credits));
+        }
+        for (track, assigned) in self.mp3_tracks.iter_mut().zip(other) {
+            if let Some(rule) = assigned.as_ref().and_then(|a| a.rule) {
+                rules.insert(track.relative_path.clone(), rule);
+            }
+            let credits = assigned
+                .as_ref()
+                .map(|a| a.credits.clone())
+                .unwrap_or_else(Credits::empty);
+            track.source.credits = Some(credits);
+        }
+        self.artists = settings.clone();
+        self.credit_rules = rules;
+    }
+
+    /// The credits and rules currently assigned to each inspected track
+    /// (`assign_credits`), keyed by relative path.
+    pub(crate) fn assigned_credits(&self) -> BTreeMap<String, artists::Assigned> {
+        let mut out = BTreeMap::new();
+        for track in &self.tracks {
+            if let Some(credits) = track.metadata.credits() {
+                out.insert(
+                    track.relative_path.clone(),
+                    artists::Assigned {
+                        credits: credits.clone(),
+                        rule: self.credit_rules.get(&track.relative_path).copied(),
+                    },
+                );
+            }
+        }
+        for track in &self.mp3_tracks {
+            if let Some(credits) = &track.source.credits {
+                out.insert(
+                    track.relative_path.clone(),
+                    artists::Assigned {
+                        credits: credits.clone(),
+                        rule: self.credit_rules.get(&track.relative_path).copied(),
+                    },
+                );
+            }
+        }
+        out
+    }
+
+    /// Apply precomputed full-library credits (chosen under `settings`) to a
+    /// narrowed selection, so replaced tracks keep their album's shared album
+    /// artist even when their album-mates are outside the narrowed selection
+    /// and not uniquely matched on the phone.
+    pub(crate) fn apply_assigned_credits(
+        &mut self,
+        settings: &artists::Settings,
+        assigned: &BTreeMap<String, artists::Assigned>,
+    ) {
+        let mut rules = BTreeMap::new();
+        for track in &mut self.tracks {
+            let found = assigned.get(&track.relative_path);
+            if let Some(rule) = found.and_then(|a| a.rule) {
+                rules.insert(track.relative_path.clone(), rule);
+            }
+            track.metadata.set_credits(found.map(|a| a.credits.clone()));
+        }
+        for track in &mut self.mp3_tracks {
+            let found = assigned.get(&track.relative_path);
+            if let Some(rule) = found.and_then(|a| a.rule) {
+                rules.insert(track.relative_path.clone(), rule);
+            }
+            track.source.credits = found.map(|a| a.credits.clone());
+        }
+        self.artists = settings.clone();
+        self.credit_rules = rules;
+    }
+
     pub fn ensure_unambiguous(&self) -> Result<()> {
         self.ensure_complete()?;
         ensure!(
@@ -483,6 +642,46 @@ impl SourceCollection {
         );
         Ok(())
     }
+}
+
+/// Non-compilation albums on the phone that still hold at least one live track
+/// after `excluding` track PIDs are removed.
+pub(crate) fn existing_phone_albums(
+    catalog: &Catalog,
+    excluding: &BTreeSet<u64>,
+) -> Vec<(String, String)> {
+    if excluding.is_empty() {
+        return catalog
+            .albums()
+            .values()
+            .filter(|a| a.live_track_count > 0 && !a.all_compilations && !a.has_compilation_tracks)
+            .filter_map(|a| {
+                let artist = catalog.artists().get(&a.artist_internal_id)?;
+                Some((a.name.clone(), artist.name.clone()))
+            })
+            .collect();
+    }
+    let mut remaining: BTreeMap<u64, (usize, bool)> = BTreeMap::new();
+    for track in catalog.tracks() {
+        if excluding.contains(&track.sync_id) {
+            continue;
+        }
+        let entry = remaining.entry(track.album_sync_id).or_insert((0, false));
+        entry.0 += 1;
+        entry.1 |= track.metadata.is_compilation;
+    }
+    catalog
+        .albums()
+        .values()
+        .filter_map(|a| {
+            let &(live_count, has_comp) = remaining.get(&a.sync_id)?;
+            if live_count == 0 || a.all_compilations || has_comp {
+                return None;
+            }
+            let artist = catalog.artists().get(&a.artist_internal_id)?;
+            Some((a.name.clone(), artist.name.clone()))
+        })
+        .collect()
 }
 
 /// Inspect every selected source exactly once, without progress reports.
@@ -584,7 +783,49 @@ pub fn inspect_with_progress(
         duplicates,
         convert_flac: false,
         apple_music_artist_ids: Default::default(),
+        artists: artists::Settings::default(),
+        credit_rules: BTreeMap::new(),
     })
+}
+
+/// An ALAC source's tags read from `path`, projected with `credits`, the
+/// artist fields chosen for it with its album, which the file alone does not
+/// hold. Every later reading of a planned file goes through here or
+/// [`read_other`], so none projects its bare tags.
+pub(crate) fn read_alac(path: &Path, credits: Option<&Credits>) -> Result<metadata::Metadata> {
+    let mut fresh = metadata::read(path)?;
+    fresh.set_credits(credits.cloned());
+    Ok(fresh)
+}
+
+/// Another format's source read from `path`, projected with `credits`
+/// ([`read_alac`]).
+pub(crate) fn read_other(
+    path: &Path,
+    credits: Option<&Credits>,
+) -> Result<music_protocol::media::mpeg::Source> {
+    let mut fresh = music_protocol::media::mpeg::read(path)?;
+    fresh.credits = credits.cloned();
+    Ok(fresh)
+}
+
+/// An ALAC source's tags read again from `path`, with the credits chosen for
+/// `inspected`, the reading it is checked against: the two then compare by
+/// their tags, and project as that reading does.
+pub(crate) fn reread_alac(
+    path: &Path,
+    inspected: &metadata::Metadata,
+) -> Result<metadata::Metadata> {
+    read_alac(path, inspected.credits())
+}
+
+/// Another format's source read again from `path`, with the credits chosen
+/// for `inspected` ([`reread_alac`]).
+pub(crate) fn reread_other(
+    path: &Path,
+    inspected: &music_protocol::media::mpeg::Source,
+) -> Result<music_protocol::media::mpeg::Source> {
+    read_other(path, inspected.credits.as_ref())
 }
 
 /// Why neither reader takes an M4A: an AAC file's real fault would otherwise

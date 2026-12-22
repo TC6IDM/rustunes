@@ -55,6 +55,8 @@ pub(crate) async fn run(options: Options<'_>, engine: &Engine) -> Result<ApplyRe
         options.plan,
         options.snapshot,
         options.journal,
+        &engine.artist_settings()?,
+        engine.assigned_credits(),
         &long_control,
     )?;
     // Exact description eligibility is still separate from physical/native authority.

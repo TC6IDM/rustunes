@@ -9,6 +9,7 @@ fn enclosing_deadline_and_cancellation_are_shared_without_renewal() {
         device: DeviceConfig::default(),
         deadline: Some(deadline),
         cancelled: Arc::clone(&cancelled),
+        artists: crate::engine::default_artist_settings,
     });
     let first = engine.control(120);
     let second = engine.control(1800);
@@ -49,4 +50,50 @@ async fn nested_engine_observers_remain_scoped_to_their_caller() {
     observe(Event::ComparingSources).unwrap();
     assert_eq!(outer_count.load(Ordering::Relaxed), 2);
     assert_eq!(inner_count.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn artist_settings_come_from_the_config_once_a_run() {
+    static READS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let engine = Engine::quiet(Config {
+        device: DeviceConfig::default(),
+        deadline: None,
+        cancelled: Arc::new(AtomicBool::new(false)),
+        artists: || {
+            READS.fetch_add(1, Ordering::SeqCst);
+            Ok(super::ArtistSettings {
+                album_artist: super::AlbumArtistMode::Tags,
+                separator: " & ".into(),
+            })
+        },
+    });
+    for _ in 0..2 {
+        let settings = engine.clone().artist_settings().unwrap();
+        assert_eq!(settings.album_artist, super::AlbumArtistMode::Tags);
+        assert_eq!(settings.separator, " & ");
+    }
+    assert_eq!(READS.load(Ordering::SeqCst), 1);
+    // A setting that cannot be used stops what needs it, every time.
+    let refused = Engine::quiet(Config {
+        device: DeviceConfig::default(),
+        deadline: None,
+        cancelled: Arc::new(AtomicBool::new(false)),
+        artists: || anyhow::bail!("unusable"),
+    });
+    assert!(refused.artist_settings().is_err());
+    assert!(refused.artist_settings().is_err());
+    // Preloaded settings avoid reading config.json again.
+    let preloaded = Engine::quiet(Config {
+        device: DeviceConfig::default(),
+        deadline: None,
+        cancelled: Arc::new(AtomicBool::new(false)),
+        artists: || anyhow::bail!("loader must not be called when settings are preloaded"),
+    })
+    .with_artist_settings(super::ArtistSettings {
+        album_artist: super::AlbumArtistMode::Tags,
+        separator: " / ".into(),
+    });
+    let settings = preloaded.artist_settings().unwrap();
+    assert_eq!(settings.album_artist, super::AlbumArtistMode::Tags);
+    assert_eq!(settings.separator, " / ");
 }

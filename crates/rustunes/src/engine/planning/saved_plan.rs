@@ -14,6 +14,7 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     engine::planning::additive::{self, Candidate, Decision, Plan},
+    engine::planning::artists::{Assigned, Settings},
     engine::planning::collections::CandidateIds,
     engine::planning::source_collection::{self, SelectionOptions, SourceCollection},
     engine::state::journal::{Identity, Journal},
@@ -42,8 +43,17 @@ pub fn load_read_only(
     plan_path: &Path,
     snapshot_path: &Path,
     journal_path: &Path,
+    artists: &Settings,
 ) -> Result<Validated> {
-    load_with_access(plan_path, snapshot_path, journal_path, None, false)
+    load_with_access(
+        plan_path,
+        snapshot_path,
+        journal_path,
+        artists,
+        None,
+        None,
+        false,
+    )
 }
 
 /// Controlled mixed execution keeps the original deadline through source
@@ -52,10 +62,20 @@ pub(crate) fn load_read_only_with_control(
     plan_path: &Path,
     snapshot_path: &Path,
     journal_path: &Path,
+    artists: &Settings,
+    assigned: Option<&BTreeMap<String, Assigned>>,
     control: &crate::engine::execution::native_insert::Control,
 ) -> Result<Validated> {
     control.check()?;
-    load_with_access(plan_path, snapshot_path, journal_path, Some(control), false)
+    load_with_access(
+        plan_path,
+        snapshot_path,
+        journal_path,
+        artists,
+        assigned,
+        Some(control),
+        false,
+    )
 }
 
 /// Sync's initial cover/source expectations are inspection only. The later
@@ -64,14 +84,28 @@ pub(crate) fn load_sync_expectations(
     plan_path: &Path,
     snapshot_path: &Path,
     journal_path: &Path,
+    artists: &Settings,
+    assigned: Option<&BTreeMap<String, Assigned>>,
 ) -> Result<Validated> {
-    load_with_access(plan_path, snapshot_path, journal_path, None, true)
+    load_with_access(
+        plan_path,
+        snapshot_path,
+        journal_path,
+        artists,
+        assigned,
+        None,
+        true,
+    )
 }
 
+/// `artists` are this run's artist settings, which the plan must have been
+/// made under.
 fn load_with_access(
     plan_path: &Path,
     snapshot_path: &Path,
     journal_path: &Path,
+    artists: &Settings,
+    assigned: Option<&BTreeMap<String, Assigned>>,
     control: Option<&crate::engine::execution::native_insert::Control>,
     description_only: bool,
 ) -> Result<Validated> {
@@ -89,6 +123,7 @@ fn load_with_access(
             && saved["execution_authorized_by_plan"] == false,
         "unsupported saved plan schema or mode"
     );
+    let artists = planned_artists(&saved, artists)?;
     let snapshot = match control {
         Some(control) => snapshot::open_with_control(snapshot_path, control)?,
         None => snapshot::open(snapshot_path)?,
@@ -169,6 +204,10 @@ fn load_with_access(
             .as_bool()
             .context("invalid existing-track preservation policy")?,
     };
+    match assigned {
+        Some(assigned) => sources.apply_assigned_credits(&artists, assigned),
+        None => sources.assign_credits(&artists, preserve_existing.then_some(&snapshot.catalog)),
+    }
     let evidence = || {
         journal.as_ref().map(|journal| additive::JournalEvidence {
             journal,
@@ -211,6 +250,36 @@ fn load_with_access(
         identity,
         journal,
     })
+}
+
+/// The artist settings a saved plan was made with, which must still be
+/// `current`, this run's: the plan shows what they send, and another setting
+/// sends other names.
+pub(crate) fn planned_artists(saved: &Value, current: &Settings) -> Result<Settings> {
+    let planned: Settings = serde_json::from_value(
+        saved
+            .get("artists")
+            .context("the plan was made by an older version; make a new plan")?
+            .clone(),
+    )
+    .context("this version cannot read the plan's artist settings; make a new plan")?;
+    ensure!(
+        planned == *current,
+        "the artist settings changed after this plan was made (album artist {} and separator {:?} then, {} and {:?} now); make a new plan, or set them back with `rustunes config`",
+        planned.album_artist.as_str(),
+        planned.separator,
+        current.album_artist.as_str(),
+        current.separator
+    );
+    Ok(planned)
+}
+
+/// [`planned_artists`] of the plan saved at `path`, before anything else is
+/// read or reached.
+pub(crate) fn ensure_planned_artists(path: &Path, current: &Settings) -> Result<()> {
+    let saved = unique_value(&read_stable(path)?)
+        .context("reading saved JSON plan with unique object keys")?;
+    planned_artists(&saved, current).map(drop)
 }
 
 /// Exact reconstruction is separate from permission to apply a described action.
@@ -301,6 +370,35 @@ pub(super) fn read_stable(path: &Path) -> Result<Vec<u8>> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_plan_is_rebuilt_only_under_the_artist_settings_it_was_made_with() {
+        // The run's settings are the defaults.
+        let current = Settings::default();
+        let made = |album_artist: &str, separator: &str| json!({"artists":{"album_artist":album_artist,"separator":separator,"albums":[]}});
+        let settings = planned_artists(&made("shared", "; "), &current).unwrap();
+        assert_eq!(settings, current);
+        let changed =
+            |saved: Value| format!("{:#}", planned_artists(&saved, &current).unwrap_err());
+        let error = changed(made("tags", "; "));
+        assert!(
+            error.starts_with("the artist settings changed after this plan was made (album artist tags and separator \"; \" then, shared and \"; \" now)"),
+            "{error}"
+        );
+        assert!(changed(made("shared", " & ")).contains("separator \" & \" then"));
+        assert_eq!(
+            changed(json!({"schema":"rustunes.additive-plan"})),
+            "the plan was made by an older version; make a new plan"
+        );
+        // A mode this version does not know, as a newer version may write.
+        assert!(
+            changed(made("both", "; ")).starts_with(
+                "this version cannot read the plan's artist settings; make a new plan"
+            ),
+            "{}",
+            changed(made("both", "; "))
+        );
+    }
     #[test]
     fn saved_descriptions_reject_duplicate_json_keys_at_every_level() {
         for bytes in [
@@ -331,5 +429,46 @@ mod tests {
         assert_eq!(pid(&json!("ffffffffffffffff")).unwrap(), u64::MAX);
         assert!(strings(&json!(["a", "a"])).is_err());
         assert!(strings(&json!([1])).is_err());
+    }
+
+    #[test]
+    fn load_read_only_rejects_mismatched_artists_before_opening_snapshot() {
+        let dir = std::env::temp_dir().join(format!(
+            "saved-plan-artists-early-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let plan = dir.join("plan.json");
+        fs::write(
+            &plan,
+            serde_json::to_vec(&json!({
+                "schema": "rustunes.additive-plan",
+                "mode": "additive_dry_run",
+                "phone_deletions": 0,
+                "execution_authorized_by_plan": false,
+                "artists": { "album_artist": "tags", "separator": "; ", "albums": [] }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        // Snapshot path does not exist; artist mismatch must fail first.
+        let error = load_read_only(
+            &plan,
+            &dir.join("missing-snapshot"),
+            &dir.join("missing-journal"),
+            &Settings::default(),
+        )
+        .err()
+        .unwrap()
+        .to_string();
+        assert!(
+            error.contains("the artist settings changed after this plan was made"),
+            "{error}"
+        );
+        fs::remove_dir_all(&dir).unwrap();
     }
 }

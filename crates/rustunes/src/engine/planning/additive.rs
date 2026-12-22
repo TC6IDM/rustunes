@@ -47,6 +47,9 @@ pub struct Plan {
     /// album artist's new M4A songs send. Absent while it is off.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub apple_music_artist_ids: super::ArtistIds,
+    /// How artists are sent, and the albums whose tracks go under an album
+    /// artist that their tags alone do not give.
+    pub artists: ArtistsPlan,
     pub source_root: String,
     pub selection: SelectionScope,
     pub exclusions: Vec<ExcludedSource>,
@@ -73,6 +76,120 @@ pub struct Plan {
     pub phone_deletions: u32,
     /// Always false: a plan alone authorizes no write.
     pub execution_authorized_by_plan: bool,
+}
+
+#[derive(Clone, Serialize)]
+pub struct ArtistsPlan {
+    pub album_artist: crate::engine::planning::artists::AlbumArtistMode,
+    pub separator: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub albums: Vec<AlbumArtistLine>,
+}
+
+/// The tracks of one album listed under one album artist, where at least one
+/// of them goes there although its tags alone would list it elsewhere.
+#[derive(Clone, Serialize)]
+pub struct AlbumArtistLine {
+    pub album: String,
+    pub album_artist: String,
+    pub rule: crate::engine::planning::artists::Rule,
+    /// The album's tracks under this album artist.
+    pub tracks: usize,
+    /// Those of them whose tags alone would list them elsewhere.
+    pub moved: usize,
+    /// The tracks' source paths.
+    pub paths: Vec<String>,
+    /// The moving tracks' source paths (those counted in `moved`), kept in
+    /// memory for the text plan's inline hint.
+    #[serde(skip)]
+    pub(crate) moved_paths: Vec<String>,
+}
+
+impl ArtistsPlan {
+    /// The settings `sources` were credited under, and the albums
+    /// `assign_credits` changed.
+    fn of(sources: &SourceCollection) -> Self {
+        use crate::engine::planning::artists::Rule;
+        let mut lines: BTreeMap<(String, String), AlbumArtistLine> = BTreeMap::new();
+        let tracks = sources
+            .tracks
+            .iter()
+            .filter(|t| t.metadata.compilation != Some(true))
+            .map(|t| {
+                (
+                    &t.relative_path,
+                    music_protocol::media::metadata::tag_values(&t.metadata.album).next(),
+                    t.metadata.credits(),
+                )
+            })
+            .chain(
+                sources
+                    .mp3_tracks
+                    .iter()
+                    .filter(|t| t.source.metadata.compilation != Some(true))
+                    .map(|t| {
+                        (
+                            &t.relative_path,
+                            music_protocol::media::metadata::tag_values(&t.source.metadata.album)
+                                .next(),
+                            t.source.credits.as_ref(),
+                        )
+                    }),
+            );
+        for (path, album, credits) in tracks {
+            let (Some(album), Some(credits)) = (album, credits) else {
+                continue;
+            };
+            if credits.artist.is_empty() {
+                continue;
+            }
+            let rule = sources.credit_rules.get(path).copied();
+            let moved = credits.album_artist.is_some()
+                && matches!(
+                    rule,
+                    Some(Rule::Common | Rule::PhoneAlbum | Rule::FirstListed)
+                );
+            let key = (
+                crate::engine::planning::artists::album_key(album),
+                crate::engine::planning::artists::fold(credits.filed_under()),
+            );
+            let line = lines.entry(key).or_insert_with(|| AlbumArtistLine {
+                album: album.to_owned(),
+                album_artist: credits.filed_under().to_owned(),
+                rule: rule.unwrap_or(Rule::Tag),
+                tracks: 0,
+                moved: 0,
+                paths: Vec::new(),
+                moved_paths: Vec::new(),
+            });
+            line.tracks += 1;
+            line.paths.push(path.clone());
+            if moved {
+                if line.moved == 0 {
+                    line.album_artist = credits.filed_under().to_owned();
+                    line.rule = rule.unwrap_or(Rule::Tag);
+                }
+                line.moved += 1;
+                line.moved_paths.push(path.clone());
+            }
+        }
+        let albums: Vec<_> = lines.into_values().filter(|l| l.moved > 0).collect();
+        for line in &albums {
+            tracing::info!(
+                album = %line.album,
+                album_artist = %line.album_artist,
+                rule = line.rule.as_str(),
+                tracks = line.tracks,
+                moved = line.moved,
+                "album artist chosen for the album's tracks"
+            );
+        }
+        Self {
+            album_artist: sources.artists.album_artist,
+            separator: sources.artists.separator.clone(),
+            albums,
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -116,6 +233,15 @@ impl Plan {
 }
 
 impl SourceDecision {
+    /// The cover bytes a sync sends again for this track because its album
+    /// shows none (`ArtworkDecision::AlbumCoverMissing`).
+    pub fn album_cover(&self) -> Option<usize> {
+        match self.artwork {
+            ArtworkDecision::AlbumCoverMissing { bytes, .. } => Some(bytes),
+            _ => None,
+        }
+    }
+
     /// The cover bytes a sync sends again for this kept or updated ALAC it
     /// manages when no binding proves the phone's cover (each in a phone
     /// session of its own): what sync's cover phase selects. Add-only sends
@@ -164,9 +290,12 @@ impl Plan {
     }
 }
 
+mod album_covers;
+pub(crate) use album_covers::album_cover_candidate;
 mod managed_source;
 pub(crate) mod skip;
 pub(crate) mod source_metadata;
+mod unschedulable;
 pub(crate) mod update;
 
 pub(crate) fn metadata_catalogue_fields(catalog: &Catalog, track: &Track) -> serde_json::Value {
@@ -285,7 +414,22 @@ pub enum Decision {
         code: &'static str,
         reason: String,
         message: String,
+        /// What left it out, where `code` alone does not say.
+        #[serde(skip)]
+        cause: SkipCause,
     },
+}
+
+/// What left a source out (`Decision::Skip`), where its code alone does not
+/// say.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SkipCause {
+    /// The source itself.
+    #[default]
+    Source,
+    /// An Update the phone's group rules let no sequence of edits finish
+    /// (`unschedulable::leave_out`).
+    GroupRules,
 }
 
 #[derive(Serialize)]
@@ -322,6 +466,16 @@ pub enum ArtworkDecision {
         sha256: String,
         bytes: usize,
         observed_cache_ids: Vec<u32>,
+    },
+    /// The verified cover of a kept owned track, sent again
+    /// because the phone shows none for its album: an album shows the cover
+    /// last sent for one of its members, and one an edit moved members into
+    /// starts without one. One member per album (`album_covers::assign`).
+    AlbumCoverMissing {
+        sha256: String,
+        bytes: usize,
+        cache_id: u32,
+        album_id: String,
     },
     UnavailableUntilSourceValidated,
 }
@@ -373,7 +527,7 @@ pub fn build_from_snapshot(
     candidates: &BTreeMap<String, Candidate>,
     preserve_existing_tracks: bool,
 ) -> Result<Plan> {
-    build_inner(
+    let mut plan = build_inner(
         sources,
         &snapshot.catalog,
         &snapshot.index,
@@ -381,7 +535,9 @@ pub fn build_from_snapshot(
         journal,
         candidates,
         preserve_existing_tracks,
-    )
+    )?;
+    unschedulable::leave_out(&mut plan, snapshot, None)?;
+    Ok(plan)
 }
 
 /// Mixed execution replans retain the caller's absolute deadline and Arc.
@@ -404,6 +560,10 @@ pub(crate) fn build_from_snapshot_with_control(
         preserve_existing_tracks,
         Some(control),
     )
+    .and_then(|mut plan| {
+        unschedulable::leave_out(&mut plan, snapshot, Some(control))?;
+        Ok(plan)
+    })
 }
 
 fn build_inner(
@@ -530,8 +690,11 @@ fn build_inner_with_control(
         matched.extend(exact.iter().copied());
         let mut row = source_row(source);
         let projected = ProjectedFields::from_source(&source.metadata);
-        let report =
-            source_validation::inspect(&sources.base_directory.join(&source.relative_path), false);
+        let report = source_validation::inspect_credited(
+            &sources.base_directory.join(&source.relative_path),
+            false,
+            source.metadata.credits(),
+        );
         let revalidation = check_revalidation(source, &report);
         let source_supported = report.supported_by_current_profile;
         row.validation_issues = report.issues;
@@ -947,6 +1110,9 @@ fn build_inner_with_control(
     }
     rows.sort_by(|a, b| a.relative_path.cmp(&b.relative_path));
     skip::leave_out(&mut rows);
+    if !preserve_existing_tracks {
+        album_covers::assign(&mut rows, catalog)?;
+    }
     let (recent_play_resets, recent_skip_resets) = artwork_recent_reset_disclosure(&rows, catalog);
     if let (Some(Ok(context)), Some(_)) = (&managed_context, journal_evidence) {
         // The held managed ancestry still needs a final publication recheck.
@@ -961,6 +1127,7 @@ fn build_inner_with_control(
         preserve_existing_tracks,
         convert_flac: sources.convert_flac,
         apple_music_artist_ids: sources.apple_music_artist_ids.clone(),
+        artists: ArtistsPlan::of(sources),
         source_root: sources
             .root
             .to_str()
@@ -1042,14 +1209,35 @@ fn mp3_row(
     preserve_existing_tracks: bool,
 ) -> Result<SourceDecision> {
     let f = &source.source.fingerprint;
-    let exact: Vec<_> = index
+    let mut exact: Vec<_> = index
         .other_audio()
         .values()
         .filter(|t| t.file_bytes == f.file_bytes && hex(&t.full_file_sha256) == f.full_file_sha256)
         .collect();
-    let fresh =
-        music_protocol::media::mpeg::read(&sources.base_directory.join(&source.relative_path));
+    let fresh = super::source_collection::reread_other(
+        &sources.base_directory.join(&source.relative_path),
+        &source.source,
+    );
     let revalidated = fresh.as_ref().is_ok_and(|s| s == &source.source);
+    // The file this tool sent, still on the phone unchanged, whose catalogue
+    // fields differ from what this run sends: the artist settings changed
+    // since (`config album-artist`, `config artist-separator`). It is brought
+    // up to date as a retagged one is, below; one that already shows them
+    // stays a full-file match.
+    if !preserve_existing_tracks
+        && revalidated
+        && let [held] = exact[..]
+        && journal.binding(held.sync_id, index).is_some()
+        && let Some(track) = catalog.tracks().iter().find(|t| t.sync_id == held.sync_id)
+        && let Ok(fields) = PreparedSource::read_expected(
+            &sources.base_directory.join(&source.relative_path),
+            &source.source,
+        )
+        .and_then(|prepared| prepared.projected())
+        && !compared_fields(&fields, catalog, track).0.is_empty()
+    {
+        exact.clear();
+    }
     let duplicate = sources
         .mp3_tracks
         .iter()
@@ -1086,6 +1274,12 @@ fn mp3_row(
             .find(|t| t.sync_id == audio.sync_id)
             .context("MPEG index target absent")?;
         let mut diffs = Vec::new();
+        // The artist as it is sent: joined with the album's credits.
+        let credited: Option<Vec<String>> = source
+            .source
+            .credits
+            .as_ref()
+            .map(|c| vec![c.artist.clone()]);
         for (field, current, values) in [
             (
                 "title",
@@ -1095,7 +1289,7 @@ fn mp3_row(
             (
                 "artist",
                 &track.metadata.artist,
-                &source.source.metadata.artist,
+                credited.as_ref().unwrap_or(&source.source.metadata.artist),
             ),
             (
                 "album",
@@ -1472,7 +1666,7 @@ fn update_refused(error: &anyhow::Error) -> Decision {
     }
 }
 
-fn artwork_recent_reset_disclosure(
+pub(super) fn artwork_recent_reset_disclosure(
     rows: &[SourceDecision],
     catalog: &Catalog,
 ) -> (Vec<Value>, Vec<Value>) {
@@ -1484,6 +1678,7 @@ fn artwork_recent_reset_disclosure(
             row.artwork,
             ArtworkDecision::PendingOwnedCover { .. }
                 | ArtworkDecision::SeparateUpdateNeeded { .. }
+                | ArtworkDecision::AlbumCoverMissing { .. }
         )
     });
     if !proposed {
@@ -1585,8 +1780,11 @@ pub(crate) fn uninsertable_sources(sources: &SourceCollection) -> Vec<(String, S
         *audio.entry(source.fingerprint.audio.sha256).or_default() += 1;
     }
     for source in &sources.tracks {
-        let report =
-            source_validation::inspect(&sources.base_directory.join(&source.relative_path), false);
+        let report = source_validation::inspect_credited(
+            &sources.base_directory.join(&source.relative_path),
+            false,
+            source.metadata.credits(),
+        );
         let reason = if let Err(error) = check_revalidation(source, &report) {
             Some(format!("{error:#}"))
         } else if let Err(error) = ProjectedFields::from_source(&source.metadata) {
@@ -1620,7 +1818,7 @@ pub(crate) fn uninsertable_sources(sources: &SourceCollection) -> Vec<(String, S
             > 1;
         let refusal = unconvertible(sources, &source.source)
             .or_else(|| {
-                music_protocol::media::mpeg::read(&path)
+                super::source_collection::reread_other(&path, &source.source)
                     .and_then(|fresh| {
                         ensure!(
                             fresh == source.source,

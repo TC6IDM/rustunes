@@ -67,25 +67,40 @@ pub struct Options<'a> {
 /// cut short and undone, as when the phone stops answering mid-upload.
 const CONTINUATIONS: usize = 3;
 
+/// How many fresh passes a sync makes, at most, to send covers to the albums
+/// its edits moved tracks into (`send_album_covers`).
+const COVER_PASSES: usize = 2;
+
+/// Which pass of a sync `run_pass` makes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Pass {
+    /// The sync, or a fresh pass that continues it.
+    Sync,
+    /// A fresh pass after the run's edits, for the album covers they left
+    /// missing (`send_album_covers`).
+    Covers,
+}
+
 pub(crate) async fn run(options: Options<'_>, engine: &Engine) -> Result<SyncResult> {
-    let mut result = Box::pin(run_with(options, None, engine)).await;
+    let mut result = Box::pin(run_pass(options, None, engine, Pass::Sync)).await;
     // Work an earlier run left unfinished was settled first: the sync plans
     // again from a fresh capture, since its plan described the phone before.
     if result.as_ref().err().is_some_and(settled_first) {
-        result = Box::pin(run_with(
+        result = Box::pin(run_pass(
             Options {
                 snapshot: None,
                 ..options
             },
             None,
             engine,
+            Pass::Sync,
         ))
         .await;
     }
     let mut removed = 0;
     if let Some(first) = result.as_ref().err().and_then(removed_first) {
         removed += first.0;
-        result = Box::pin(run_with(
+        result = Box::pin(run_pass(
             Options {
                 snapshot: None,
                 removals: &[],
@@ -93,6 +108,7 @@ pub(crate) async fn run(options: Options<'_>, engine: &Engine) -> Result<SyncRes
             },
             None,
             engine,
+            Pass::Sync,
         ))
         .await;
     }
@@ -107,7 +123,7 @@ pub(crate) async fn run(options: Options<'_>, engine: &Engine) -> Result<SyncRes
         };
         removed += cut.1;
         engine.emit(Event::SyncResuming(&cut.0))?;
-        result = Box::pin(run_with(
+        result = Box::pin(run_pass(
             Options {
                 snapshot: None,
                 pinned: None,
@@ -115,12 +131,181 @@ pub(crate) async fn run(options: Options<'_>, engine: &Engine) -> Result<SyncRes
             },
             None,
             engine,
+            Pass::Sync,
         ))
         .await;
     }
-    result.map(|mut result| {
-        result.removed += removed;
-        result
+    let mut result = result?;
+    result.removed += removed;
+    if covers_due(&result, &options) {
+        let quiet = engine.without_reports();
+        let covers = Options {
+            snapshot: None,
+            pinned: None,
+            leftover_files: None,
+            ..options
+        };
+        Box::pin(send_album_covers(
+            &mut result,
+            options.pinned.is_some(),
+            engine,
+            || {
+                Box::pin(async {
+                    let done = run_pass(covers, None, &quiet, Pass::Covers).await?;
+                    if done.outcome == SyncOutcome::Completed {
+                        write_completion(&done)?;
+                    }
+                    Ok(done)
+                })
+            },
+        ))
+        .await?;
+    }
+    finish(&result, engine)?;
+    Ok(result)
+}
+
+/// The run's one `complete.json` (when it completed) and `SyncFinished` (for a
+/// sync that sent or a dry run; a held sync said so when it was held).
+fn finish(result: &SyncResult, engine: &Engine) -> Result<()> {
+    if result.outcome == SyncOutcome::Blocked {
+        return Ok(());
+    }
+    if result.outcome == SyncOutcome::Completed {
+        write_completion(result)?;
+    }
+    engine.emit(Event::SyncFinished(result))
+}
+
+/// Write `complete.json` in `result.run` from the finalized `SyncResult`, so
+/// it matches the final `sync` report (after absorbing continuation and cover
+/// passes).
+fn write_completion(result: &SyncResult) -> Result<()> {
+    let mut completion = serde_json::json!({
+        "schema": "rustunes.sync-completion",
+        "managed_covers_verified": result.managed_covers_verified,
+        "existing_unmanaged_covers_unverified": result.existing_unmanaged_covers_unverified,
+        "journal": result.journal,
+        "plan": result.plan,
+    });
+    if result.metadata_updates_verified > 0 {
+        completion["verified_metadata_updates"] = result.metadata_updates_verified.into();
+    }
+    if result.covers_left_out > 0 {
+        completion["add_only_covers_left_out"] = result.covers_left_out.into();
+    }
+    if result.album_covers_waiting {
+        completion["album_covers_waiting"] = true.into();
+    }
+    completion["skipped"] = serde_json::to_value(&result.skipped)?;
+    private_write(
+        &result.run.join("complete.json"),
+        &serde_json::to_vec_pretty(&completion)?,
+    )?;
+    File::open(&result.run)?.sync_all()?;
+    Ok(())
+}
+
+/// Whether the sync's edits left albums to send covers to: it sent, and
+/// moved a track whose cover can go to its album again into another album.
+/// A dry run sends nothing, and an add-only sync edits nothing.
+fn covers_due(result: &SyncResult, options: &Options<'_>) -> bool {
+    result.outcome == SyncOutcome::Completed
+        && result.regrouped_albums
+        && !options.dry_run
+        && !options.add_only
+}
+
+/// Edits that move tracks into other albums leave albums the phone shows no
+/// cover for until a cover of one of their members is sent again. A fresh
+/// pass (`pass`) plans one for each (`ArtworkDecision::AlbumCoverMissing`)
+/// and sends it, and so do further passes while a pass's own edits move more
+/// tracks, up to `COVER_PASSES`. Each pass's work joins `result`.
+///
+/// These covers never fail a sync that has sent: a pass that fails or is
+/// held, or albums still waiting after the last pass, leave a notice that the
+/// next sync sends them, and the run ends with its outcome, as not having
+/// sent everything. A saved plan's run (`pinned`) sends only what its plan
+/// lists, so it only says so.
+async fn send_album_covers<F, P>(
+    result: &mut SyncResult,
+    pinned: bool,
+    engine: &Engine,
+    mut pass: F,
+) -> Result<()>
+where
+    F: FnMut() -> P,
+    P: std::future::Future<Output = Result<SyncResult>>,
+{
+    let waiting = |result: &mut SyncResult, why: Option<&str>| {
+        result.album_covers_waiting = true;
+        engine.emit(Event::AlbumCoversWaiting(why))
+    };
+    if pinned {
+        return waiting(result, None);
+    }
+    let mut regrouped = true;
+    let mut passes = 0;
+    while another_cover_pass(regrouped, passes) {
+        passes += 1;
+        engine.emit(Event::AlbumCoversFollowing)?;
+        match pass().await {
+            Ok(done) if done.outcome == SyncOutcome::Completed => {
+                regrouped = done.regrouped_albums;
+                result.absorb(done);
+            }
+            Ok(held) => {
+                let why = format!("a fresh plan was held; its plan is {}", held.plan.display());
+                result.absorb(held);
+                return waiting(result, Some(&why));
+            }
+            Err(error) if engine.check().is_ok() => {
+                return waiting(result, Some(&format!("{error:#}")));
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    if regrouped {
+        return waiting(
+            result,
+            Some("the album covers took more passes than a sync makes"),
+        );
+    }
+    Ok(())
+}
+
+/// Whether `send_album_covers` makes another pass: the last one's edits
+/// moved tracks into other albums, and fewer than `COVER_PASSES` ran.
+fn another_cover_pass(regrouped: bool, passes: usize) -> bool {
+    regrouped && passes < COVER_PASSES
+}
+
+/// What a pass's plan asks of it, before anything is sent.
+struct Planned {
+    /// The sources the plan leaves out.
+    skipped: Vec<Skipped>,
+    /// What holds the sync, when the plan is not ready.
+    held: Option<Vec<Hold>>,
+    /// The metadata updates it sends.
+    updates: Vec<metadata_batch::SourceUpdate>,
+    /// A removal left to the sync goes first, and the sync plans again.
+    remove_first: bool,
+    /// Its updates move tracks into other albums (`regroups_albums`).
+    regroups: bool,
+}
+
+/// Whether the plan's metadata updates move a track whose cover can go to
+/// its album again into another album: a new album, album artist or
+/// compilation flag for an owned ALAC whose cover is already verified
+/// (`additive::album_cover_candidate`) or sent in this run's cover phase
+/// (`SourceDecision::cover_resent`). Other formats' covers are not sent
+/// again, so their albums take no pass.
+fn regroups_albums(plan: &crate::engine::planning::additive::Plan, add_only: bool) -> bool {
+    plan.sources.iter().any(|row| {
+        (crate::engine::planning::additive::album_cover_candidate(row)
+            || row.cover_resent(add_only).is_some())
+            && matches!(&row.decision, Decision::Update { changes, .. }
+                if changes.iter().any(|c| matches!(c.field, "album" | "album_artist" | "compilation")))
     })
 }
 
@@ -180,6 +365,20 @@ pub(crate) async fn run_with(
     coordination: Option<CoordinationId>,
     engine: &Engine,
 ) -> Result<SyncResult> {
+    let result = Box::pin(run_pass(options, coordination, engine, Pass::Sync)).await?;
+    finish(&result, engine)?;
+    Ok(result)
+}
+
+/// One pass of a sync: it plans from a capture and sends, but leaves its
+/// `SyncFinished` to the caller, which may take further passes into its
+/// result. A held pass reports what holds it.
+async fn run_pass(
+    options: Options<'_>,
+    coordination: Option<CoordinationId>,
+    engine: &Engine,
+    pass: Pass,
+) -> Result<SyncResult> {
     engine.check()?;
     ensure!(
         (1..=1800).contains(&options.seconds),
@@ -198,7 +397,8 @@ pub(crate) async fn run_with(
         coordination.is_none() || options.journal.is_some(),
         "a replacement's sync is given the replacement's journal"
     );
-    // Invalid local selection must fail before expensive device work.
+    // Invalid local selection and artist settings must fail before expensive device work.
+    engine.artist_settings()?;
     crate::engine::planning::source_collection::select(options.source, options.selection)?;
     let run = layout::new_run(options.state)?;
     engine.emit(Event::RunEvidence(&run))?;
@@ -303,6 +503,43 @@ pub(crate) async fn run_with(
         .iter()
         .map(|t| format!("{t:016x}"))
         .collect();
+    let left_ids: std::collections::BTreeSet<u64> = options.removals.iter().copied().collect();
+    let empty_ids = std::collections::BTreeSet::new();
+    let changes_albums = |ids: &std::collections::BTreeSet<u64>| {
+        !ids.is_empty()
+            && crate::engine::planning::source_collection::existing_phone_albums(
+                &saved.catalog,
+                &empty_ids,
+            ) != crate::engine::planning::source_collection::existing_phone_albums(
+                &saved.catalog,
+                ids,
+            )
+    };
+    let removals_change_albums = add_only && changes_albums(&left_ids);
+    // In a dry run of `--add-remove`, `delete::run` did not remove
+    // `pinned.removals` from the phone; credit additions against the
+    // post-removal albums so preflight checks the same album state the real
+    // run will see.
+    let dry_run_engine;
+    let engine = if options.dry_run
+        && add_only
+        && engine.assigned_credits().is_none()
+        && let Some(pinned) = options.pinned
+        && changes_albums(&pinned.removals)
+    {
+        let artists = engine.artist_settings()?;
+        let selection =
+            crate::engine::planning::source_collection::select(options.source, options.selection)?;
+        let mut sources = crate::engine::planning::source_collection::inspect_with_progress(
+            &selection,
+            |_, _| engine.check(),
+        )?;
+        sources.assign_credits_excluding(&artists, Some(&saved.catalog), &pinned.removals);
+        dry_run_engine = engine.with_assigned_credits(sources.assigned_credits());
+        &dry_run_engine
+    } else {
+        engine
+    };
     let planning_engine = engine.clone();
     let ready = tokio::task::spawn_blocking(move || {
         let report = planning_engine.plan(PlanRequest {
@@ -315,29 +552,42 @@ pub(crate) async fn run_with(
             plan_options: &plan_options,
         })?;
         planning_engine.emit(Event::PlanReady(&report))?;
-        let skipped = Skipped::planned(&report.plan);
+        let mut planned = Planned {
+            skipped: Skipped::planned(&report.plan),
+            held: None,
+            updates: Vec::new(),
+            remove_first: false,
+            regroups: false,
+        };
         // The plan was made with the removals' tracks on the phone; one it
-        // matches must go first, and the sync plan again without it.
+        // matches, or one whose removal changes the phone's existing albums
+        // for add-only crediting, must go first, and the sync plan again
+        // without it.
         let preserved = &report.plan.preserved_unmatched_device_tracks;
-        if left.iter().any(|track| !preserved.contains(track)) {
-            return Ok::<_, anyhow::Error>((None, Vec::new(), skipped, true));
+        if left.iter().any(|track| !preserved.contains(track)) || removals_change_albums {
+            planned.remove_first = true;
+            return Ok::<_, anyhow::Error>(planned);
         }
         if let Some(pinned) = &pinned {
             pinned.check_sync(&report.plan)?;
         }
         if report.ready() {
-            return Ok((
-                None,
-                metadata_batch::source_updates(&report.plan)?,
-                skipped,
-                false,
-            ));
+            planned.updates = metadata_batch::source_updates(&report.plan)?;
+            planned.regroups = regroups_albums(&report.plan, add_only);
+        } else {
+            planned.held = Some(holds(&report.plan));
         }
-        Ok((Some(holds(&report.plan)), Vec::new(), skipped, false))
+        Ok(planned)
     })
     .await
     .context("planning task failed")??;
-    let (held, updates, mut skipped, remove_first) = ready;
+    let Planned {
+        held,
+        updates,
+        mut skipped,
+        remove_first,
+        regroups,
+    } = ready;
     let descriptor = serde_json::json!({"schema":"rustunes.run", "snapshot":snapshot_path,
         "journal":journal,"plan":plan,"dry_run":options.dry_run});
     private_write(
@@ -401,11 +651,16 @@ pub(crate) async fn run_with(
         .await?;
         let mut result = SyncResult::new(SyncOutcome::Preflight, &run, &plan, &journal, 0, 0);
         result.skipped = skipped;
-        engine.emit(Event::SyncFinished(&result))?;
         return Ok(result);
     }
     // Retain exact source expectations before the audio phase changes the journal.
-    let checked = saved_plan::load_sync_expectations(&plan, &snapshot_path, &journal)?;
+    let checked = saved_plan::load_sync_expectations(
+        &plan,
+        &snapshot_path,
+        &journal,
+        &engine.artist_settings()?,
+        engine.assigned_credits(),
+    )?;
     // With a batch size of one, only MP3s are batched (one per batch).
     let mut batched = Some(insert_batch::members(&checked, options.batch_size)?)
         .filter(|b| !b.members.is_empty());
@@ -501,6 +756,8 @@ pub(crate) async fn run_with(
             // coordination) sends the new source's cover as a plain sync
             // does: the user replaces the track, cover included.
             let preserve_album = match &row.decision {
+                // Its album shows no cover to preserve.
+                _ if matches!(row.artwork, ArtworkDecision::AlbumCoverMissing { .. }) => None,
                 Decision::Add { album, .. } if options.add_only && coordination.is_none() => {
                     let id = u64::from_str_radix(&album.id, 16)?;
                     protected_albums.contains(&id).then_some(id)
@@ -563,6 +820,12 @@ pub(crate) async fn run_with(
     if !covers.is_empty() || batched_covers > 0 {
         cover::require_decoder()?;
     }
+    let additions = checked
+        .plan
+        .sources
+        .iter()
+        .filter(|row| matches!(row.decision, Decision::Add { .. }))
+        .count();
     drop(checked);
     let mut covers_left_out = 0;
     let removed;
@@ -594,19 +857,23 @@ pub(crate) async fn run_with(
                 return Err(RemovedFirst(removed).into());
             }
             removed = 0;
-            Box::pin(apply::run(
-                apply::Options {
-                    plan: &plan,
-                    snapshot: &snapshot_path,
-                    journal: &journal,
-                    trace: &run.join("audio"),
-                    host_name: options.host_name,
-                    dry_run: false,
-                },
-                engine,
-            ))
-            .await?
-            .metadata_updates()
+            if whole_library_checked(pass, additions) {
+                Box::pin(apply::run(
+                    apply::Options {
+                        plan: &plan,
+                        snapshot: &snapshot_path,
+                        journal: &journal,
+                        trace: &run.join("audio"),
+                        host_name: options.host_name,
+                        dry_run: false,
+                    },
+                    engine,
+                ))
+                .await?
+                .metadata_updates()
+            } else {
+                0
+            }
         }
     };
     // This invocation's covers go before the fresh sync, which plans again
@@ -633,12 +900,14 @@ pub(crate) async fn run_with(
         ))
         .await?;
     }
+    let mut rest = None;
     if let Some(batched) = batched.as_ref().filter(|b| b.others > 0) {
         engine.emit(Event::SyncContinuing {
             remaining: batched.others,
         })?;
-        // The fresh sync plans and sends the metadata updates as well.
-        let rest = Box::pin(run_with(
+        // The fresh sync plans and sends the metadata updates as well; its
+        // work joins this pass's result.
+        let fresh = Box::pin(run_pass(
             Options {
                 snapshot: None,
                 batch_size: 1,
@@ -648,14 +917,13 @@ pub(crate) async fn run_with(
             },
             coordination,
             engine,
+            pass,
         ))
         .await?;
-        // The fresh sync plans the same sources again.
-        for left in rest.skipped {
-            if !skipped.iter().any(|s| s.path == left.path) {
-                skipped.push(left);
-            }
+        if fresh.outcome == SyncOutcome::Completed {
+            write_completion(&fresh)?;
         }
+        rest = Some(fresh);
     } else if !updates.is_empty() {
         let directory = run.join("metadata");
         crate::engine::execution::native_insert::create_trace(&directory)?;
@@ -676,21 +944,6 @@ pub(crate) async fn run_with(
             )
         })?;
     }
-    let mut completion = serde_json::json!({"schema":"rustunes.sync-completion",
-        "managed_covers_verified":covers.len() + batched_covers,"existing_unmanaged_covers_unverified":existing_covers_unverified,
-        "journal":journal,"plan":plan});
-    if metadata_updates > 0 {
-        completion["verified_metadata_updates"] = metadata_updates.into();
-    }
-    if covers_left_out > 0 {
-        completion["add_only_covers_left_out"] = covers_left_out.into();
-    }
-    completion["skipped"] = serde_json::to_value(&skipped)?;
-    private_write(
-        &run.join("complete.json"),
-        &serde_json::to_vec_pretty(&completion)?,
-    )?;
-    File::open(&run)?.sync_all()?;
     let mut result = SyncResult::new(
         SyncOutcome::Completed,
         &run,
@@ -700,11 +953,23 @@ pub(crate) async fn run_with(
         existing_covers_unverified,
     );
     result.metadata_updates_verified = metadata_updates;
+    result.regrouped_albums = regroups && metadata_updates > 0;
     result.covers_left_out = covers_left_out;
     result.removed = removed;
     result.skipped = skipped;
-    engine.emit(Event::SyncFinished(&result))?;
+    if let Some(rest) = rest {
+        result.absorb(rest);
+    }
     Ok(result)
+}
+
+/// Whether a pass sends through `apply`, which first checks that the whole
+/// phone library is as the pass planned it. A cover pass that adds nothing
+/// skips it: right after the run's edits the phone may still rewrite its
+/// library on its own (renumbering, matching new artists), which that check
+/// would refuse, and each cover and edit session checks what it changes.
+fn whole_library_checked(pass: Pass, additions: usize) -> bool {
+    pass == Pass::Sync || additions > 0
 }
 
 /// Where a batch member's cover goes.
@@ -1084,6 +1349,324 @@ fn preserved_mpeg_keep(
 }
 #[cfg(test)]
 mod tests {
+    /// Only an update that moves a track whose cover can go to its album
+    /// again into another album asks for the fresh pass that sends the
+    /// covers such albums lack: an owned ALAC, with a verified cover or a
+    /// cover sent in the same run's cover phase. An MP3's or a converted
+    /// FLAC's cover is not sent again.
+    #[test]
+    fn only_edits_that_move_covered_alacs_between_albums_regroup_them() {
+        use crate::engine::planning::{
+            additive::{
+                ArtworkDecision, Decision, ExistingMatch, FieldDifference, skip::tests::row,
+            },
+            change::tests::sync,
+        };
+        let update = |field| {
+            let mut row = row("a.m4a", "unused", "unused");
+            row.decision = Decision::Update {
+                track_id: "0000000000000001".into(),
+                changes: vec![FieldDifference {
+                    field,
+                    current: "old".into(),
+                    desired: "new".into(),
+                }],
+            };
+            row.artwork = ArtworkDecision::VerifiedJournalMatch {
+                sha256: "aa".into(),
+                bytes: 900,
+                cache_id: 700,
+            };
+            row.matches = vec![ExistingMatch {
+                track_id: "0000000000000001".into(),
+                wire_id: "1".into(),
+                path: "iTunes_Control/Music/F00/TEST.m4a".into(),
+                codec: "alac",
+                encoded_audio_equal: true,
+                full_container_equal: true,
+                match_basis: None,
+                ownership: "inserted_by_us",
+                catalog_differences: Vec::new(),
+                canonicalized_fields: Vec::new(),
+                device_file_sha256: None,
+            }];
+            row
+        };
+        for field in ["album", "album_artist", "compilation"] {
+            assert!(
+                super::regroups_albums(&sync(vec![update(field)]), false),
+                "{field}"
+            );
+        }
+        // An owned ALAC whose cover is sent or verified in the same run's
+        // cover phase before metadata updates move it also needs a follow-up
+        // album-cover pass; add-only does not send those covers.
+        for artwork in [
+            ArtworkDecision::SeparateUpdateNeeded {
+                sha256: "aa".into(),
+                bytes: 900,
+            },
+            ArtworkDecision::ExistingNeedsVerification {
+                sha256: "aa".into(),
+                bytes: 900,
+                observed_cache_ids: vec![700],
+            },
+        ] {
+            let mut same_run_cover = update("album");
+            same_run_cover.artwork = artwork;
+            let plan = sync(vec![same_run_cover]);
+            assert!(super::regroups_albums(&plan, false));
+            assert!(!super::regroups_albums(&plan, true));
+        }
+        for field in ["title", "artist", "genre", "year"] {
+            assert!(
+                !super::regroups_albums(&sync(vec![update(field)]), false),
+                "{field}"
+            );
+        }
+        assert!(!super::regroups_albums(
+            &sync(vec![row("a.m4a", "x", "y")]),
+            false
+        ));
+        // Without a verified cover, or not sent by this tool: no pass.
+        let mut coverless = update("album");
+        coverless.artwork = ArtworkDecision::UnavailableUntilSourceValidated;
+        assert!(!super::regroups_albums(&sync(vec![coverless]), false));
+        let mut theirs = update("album");
+        theirs.matches[0].ownership = "unowned";
+        assert!(!super::regroups_albums(&sync(vec![theirs]), false));
+        // An MP3 (or a FLAC sent as ALAC, planned as one): no pass.
+        let path = std::env::temp_dir().join(format!(
+            "regroup-mpeg-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&path).unwrap();
+        let mut frame = vec![0; 417];
+        frame[..4].copy_from_slice(&[0xff, 0xfb, 0x90, 0]);
+        std::fs::write(path.join("song.mp3"), [frame.clone(), frame].concat()).unwrap();
+        let sources = source_collection::inspect(
+            &source_collection::select(&path, &SelectionOptions::default()).unwrap(),
+        )
+        .unwrap();
+        std::fs::remove_dir_all(&path).unwrap();
+        let mut mp3 = update("album");
+        mp3.mp3 = Some(sources.mp3_tracks[0].source.clone());
+        assert!(!super::regroups_albums(&sync(vec![mp3]), false));
+    }
+
+    /// A pass after the run's edits that adds nothing does not check the
+    /// whole library first, which the phone may still be rewriting.
+    #[test]
+    fn a_cover_pass_that_adds_nothing_skips_the_whole_library_check() {
+        assert!(super::whole_library_checked(super::Pass::Sync, 0));
+        assert!(super::whole_library_checked(super::Pass::Sync, 2));
+        assert!(super::whole_library_checked(super::Pass::Covers, 1));
+        assert!(!super::whole_library_checked(super::Pass::Covers, 0));
+    }
+
+    #[test]
+    fn cover_passes_repeat_while_they_regroup_up_to_the_bound() {
+        assert!(super::another_cover_pass(true, 0));
+        assert!(super::another_cover_pass(true, 1));
+        assert!(!super::another_cover_pass(true, super::COVER_PASSES));
+        assert!(!super::another_cover_pass(false, 1));
+    }
+
+    /// A sync's result, and an engine that records the events it reports.
+    fn followed() -> (
+        SyncResult,
+        Engine,
+        std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    ) {
+        let mut first = SyncResult::new(
+            SyncOutcome::Completed,
+            Path::new("/run/first"),
+            Path::new("/run/first/plan.json"),
+            Path::new("/journal"),
+            1,
+            4,
+        );
+        first.metadata_updates_verified = 3;
+        first.regrouped_albums = true;
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = std::sync::Arc::clone(&seen);
+        let engine = Engine::new(crate::engine::test_engine().config, move |event| {
+            log.lock().unwrap().push(match event {
+                Event::AlbumCoversFollowing => "following".to_owned(),
+                Event::AlbumCoversWaiting(why) => format!("waiting {why:?}"),
+                Event::SyncFinished(_) => "finished".to_owned(),
+                Event::SyncBlocked(_) => "blocked".to_owned(),
+                _ => "other".to_owned(),
+            });
+            Ok(())
+        });
+        (first, engine, seen)
+    }
+
+    fn pass(outcome: SyncOutcome, covers: usize, regrouped: bool) -> SyncResult {
+        let mut pass = SyncResult::new(
+            outcome,
+            Path::new("/run/next"),
+            Path::new("/run/next/plan.json"),
+            Path::new("/journal"),
+            covers,
+            4,
+        );
+        pass.regrouped_albums = regrouped;
+        pass
+    }
+
+    #[tokio::test]
+    async fn the_cover_pass_adds_its_work_to_the_sync() {
+        let (mut result, engine, seen) = followed();
+        let mut next = pass(SyncOutcome::Completed, 2, false);
+        next.skipped.push(Skipped {
+            path: "dropped.flac".into(),
+            code: "flac_conversion_refused",
+            reason: "it changed while it was sent".into(),
+            detail: "it changed while it was sent".into(),
+            stage: SkipStage::Send,
+        });
+        let mut next = Some(next);
+        super::send_album_covers(&mut result, false, &engine, || {
+            let next = next.take().unwrap();
+            async move { Ok(next) }
+        })
+        .await
+        .unwrap();
+        assert_eq!(*seen.lock().unwrap(), ["following"]);
+        assert_eq!(result.outcome, SyncOutcome::Completed);
+        assert_eq!(result.managed_covers_verified, 3);
+        assert_eq!(result.metadata_updates_verified, 3);
+        // The library's unmanaged covers are counted once.
+        assert_eq!(result.existing_unmanaged_covers_unverified, 4);
+        assert_eq!(result.plan, Path::new("/run/first/plan.json"));
+        assert!(!result.album_covers_waiting);
+        // A source the pass dropped while sending it shows in the result.
+        assert!(!result.sent_all());
+
+        // `finish` writes `complete.json` from the finalized result, matching
+        // the absorbed counts, skips and `album_covers_waiting`.
+        let dir = std::env::temp_dir().join(format!(
+            "sync-complete-json-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        result.run = dir.clone();
+        result.album_covers_waiting = true;
+        super::finish(&result, &engine).unwrap();
+        let written: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(dir.join("complete.json")).unwrap()).unwrap();
+        assert_eq!(written["managed_covers_verified"], 3);
+        assert_eq!(written["verified_metadata_updates"], 3);
+        assert_eq!(written["album_covers_waiting"], true);
+        assert_eq!(written["skipped"][0]["path"], "dropped.flac");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_failed_or_held_cover_pass_leaves_the_sync_done_with_a_notice() {
+        // Failed: the first pass's result stands, with a notice.
+        let (mut result, engine, seen) = followed();
+        super::send_album_covers(&mut result, false, &engine, || async {
+            Err(anyhow::anyhow!("the phone's library changed"))
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            *seen.lock().unwrap(),
+            ["following", "waiting Some(\"the phone's library changed\")"]
+        );
+        assert_eq!(result.outcome, SyncOutcome::Completed);
+        assert_eq!(
+            (
+                result.managed_covers_verified,
+                result.metadata_updates_verified
+            ),
+            (1, 3)
+        );
+        assert!(result.album_covers_waiting && result.ready() && !result.sent_all());
+        // Held: the same, and the run is not held.
+        let (mut result, engine, seen) = followed();
+        super::send_album_covers(&mut result, false, &engine, || async {
+            Ok(pass(SyncOutcome::Blocked, 0, false))
+        })
+        .await
+        .unwrap();
+        assert_eq!(seen.lock().unwrap().len(), 2);
+        assert!(seen.lock().unwrap()[1].starts_with("waiting Some(\"a fresh plan was held"));
+        assert_eq!(result.outcome, SyncOutcome::Completed);
+        assert!(result.album_covers_waiting);
+        // Cancelled: the error stands.
+        let (mut result, engine, _) = followed();
+        engine
+            .config
+            .cancelled
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(
+            super::send_album_covers(&mut result, false, &engine, || async {
+                Err(anyhow::anyhow!("cancelled"))
+            })
+            .await
+            .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn cover_passes_stop_at_the_bound_and_a_saved_plan_only_says_so() {
+        let (mut result, engine, seen) = followed();
+        let mut passes = 0;
+        super::send_album_covers(&mut result, false, &engine, || {
+            passes += 1;
+            async { Ok(pass(SyncOutcome::Completed, 1, true)) }
+        })
+        .await
+        .unwrap();
+        assert_eq!(passes, super::COVER_PASSES);
+        assert_eq!(result.managed_covers_verified, 1 + super::COVER_PASSES);
+        assert!(result.album_covers_waiting);
+        assert_eq!(
+            seen.lock().unwrap().last().unwrap(),
+            "waiting Some(\"the album covers took more passes than a sync makes\")"
+        );
+        // `apply`: no pass, a plain notice.
+        let (mut result, engine, seen) = followed();
+        super::send_album_covers(&mut result, true, &engine, || async {
+            unreachable!("a saved plan's run makes no cover pass")
+        })
+        .await
+        .unwrap();
+        assert_eq!(*seen.lock().unwrap(), ["waiting None"]);
+        assert!(result.album_covers_waiting);
+    }
+
+    /// The cover pass's own plan, apply, held and finished reports stay
+    /// quiet; its progress does not.
+    #[test]
+    fn a_quiet_engine_leaves_out_the_reports() {
+        let (result, engine, seen) = followed();
+        let quiet = engine.without_reports();
+        quiet.emit(Event::SyncFinished(&result)).unwrap();
+        quiet
+            .emit(Event::SyncBlocked(&SyncHolds {
+                holds: Vec::new(),
+                hint: None,
+            }))
+            .unwrap();
+        quiet.emit(Event::AlbumCoversFollowing).unwrap();
+        assert_eq!(*seen.lock().unwrap(), ["following"]);
+        engine.emit(Event::SyncFinished(&result)).unwrap();
+        assert_eq!(seen.lock().unwrap().last().unwrap(), "finished");
+    }
+
     /// What holds the journal is said once, in plain words with what to do,
     /// not again for every new source it holds; nothing sends people to
     /// `rustunes status`, which cannot show it.

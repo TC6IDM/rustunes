@@ -352,8 +352,11 @@ pub(crate) fn convert_into(
         };
         run(conversion_command(&flac, source, &output)?, None, abandoned)?;
         write_tags(&output, prepared, written.as_ref())?;
-        let (fingerprint, metadata, cover) =
+        let (fingerprint, mut metadata, cover) =
             check(prepared, &flac, &output, written.as_ref(), abandoned)?;
+        // The ALAC holds the FLAC's chosen credits as its tags; it projects
+        // with them too, so a reading of it again takes them as well.
+        metadata.set_credits(source.credits.clone());
         ensure!(
             music_protocol::media::held_source::same_observed_file(
                 &before,
@@ -384,9 +387,13 @@ pub(crate) fn convert_into(
 /// Convert `conversion`'s FLAC again into `directory` for a batch whose
 /// conversion is gone: the FFmpeg and the FLAC must be the ones recorded, and
 /// the result the exact file the batch sent (`sent`).
+///
+/// `credits` are the ones the FLAC was converted with (the batch's input
+/// records them), which its tags in the ALAC say.
 pub(crate) fn reconvert(
     conversion: &Conversion,
     sent: &music_protocol::media::fingerprint::TransferredSource,
+    credits: Option<&music_protocol::media::credits::Credits>,
     directory: &Directory,
 ) -> Result<PathBuf> {
     let ffmpeg = require_ffmpeg().with_context(|| format!("it needs FFmpeg; {INSTALL_FFMPEG}"))?;
@@ -397,7 +404,8 @@ pub(crate) fn reconvert(
         conversion.ffmpeg
     );
     let flac = &conversion.source_path;
-    let prepared = PreparedSource::read_expected(flac, &music_protocol::media::mpeg::read(flac)?)?;
+    let read = crate::engine::planning::source_collection::read_other(flac, credits)?;
+    let prepared = PreparedSource::read_expected(flac, &read)?;
     let identity = prepared.identity();
     ensure!(
         identity.file_bytes == conversion.source_bytes

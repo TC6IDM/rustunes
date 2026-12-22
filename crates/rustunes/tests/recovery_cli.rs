@@ -11,6 +11,7 @@ async fn conflicting_recovery_selection_refuses_before_any_saved_or_device_input
         device: DeviceConfig::new(Some("selected-device".into()), None).unwrap(),
         deadline: None,
         cancelled: Arc::new(AtomicBool::new(false)),
+        artists: || Ok(Default::default()),
     });
     let path = Path::new("this-selected-device-test-input-must-not-be-read");
     let result = engine

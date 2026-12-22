@@ -6,5 +6,6 @@ pub fn engine(cancelled: bool) -> Engine {
         device: DeviceConfig::default(),
         deadline: None,
         cancelled: Arc::new(AtomicBool::new(cancelled)),
+        artists: || Ok(Default::default()),
     })
 }

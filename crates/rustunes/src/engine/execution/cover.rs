@@ -122,17 +122,21 @@ pub(crate) async fn run(options: Options<'_>, engine: &Engine) -> Result<CoverRe
             "add-only pending cover changed after planning; existing artwork is preserved"
         );
     }
+    // An album shows the cover last sent for one of its members. One that
+    // has none (an edit moved its members into it) takes this one when it is
+    // sent again, although the track's own cover is already the source's.
+    let artwork_now = current.catalog.artwork();
+    let album_has_cover = artwork_now
+        .album_cache_ids()
+        .get(&target.album_sync_id)
+        .is_some_and(|id| artwork_now.cached_ids().contains(id));
     if let Some(existing) = binding
         .content
         .artwork
         .as_ref()
         .filter(|art| art.sha256 == cover.sha256 && art.bytes == cover.bytes.len() as u64)
-        && current
-            .catalog
-            .artwork()
-            .track_cache_ids()
-            .get(&target.sync_id)
-            == Some(&existing.cache_id)
+        && artwork_now.track_cache_ids().get(&target.sync_id) == Some(&existing.cache_id)
+        && album_has_cover
     {
         let proof = crate::engine::verification::artwork::verify_track(
             &current,

@@ -80,11 +80,12 @@ fn sources(command: &Command) -> Result<Option<(PathBuf, source_collection::Sele
 
 /// Look the command's album artists up, when `link-artists` is on and the
 /// command plans additions. `None` when it is off: nothing is read or sent.
-/// `convert_flac` is the convert-flac setting `run_parsed` read.
+/// `convert_flac` and `artist_settings` are the settings `run_parsed` read.
 pub(super) async fn before_phone(
     command: &Command,
     state: Option<PathBuf>,
     convert_flac: bool,
+    artist_settings: Option<&engine::ArtistSettings>,
     emit: impl for<'a> Fn(Event<'a>) -> Result<()> + Send + Sync + 'static,
 ) -> Result<Option<Linked>> {
     // Only the commands that plan additions read the settings, so one this
@@ -94,6 +95,10 @@ pub(super) async fn before_phone(
     }
     let Some(settings) = config::artist_links()? else {
         return Ok(None);
+    };
+    let artist_settings = match artist_settings {
+        Some(artist_settings) => artist_settings.clone(),
+        None => config::artists()?,
     };
     let Some((path, options)) = sources(command)? else {
         return Ok(None);
@@ -106,7 +111,7 @@ pub(super) async fn before_phone(
             || {
                 let selection = source_collection::select(&path, &options)?;
                 let mut last = Instant::now();
-                let sources =
+                let mut sources =
                     source_collection::inspect_with_progress(&selection, |done, total| {
                         if done == 0 || done == total || last.elapsed().as_secs() >= 5 {
                             emit(Event::InspectingSources { done, total })?;
@@ -114,6 +119,7 @@ pub(super) async fn before_phone(
                         }
                         Ok(())
                     })?;
+                sources.assign_credits(&artist_settings, None);
                 let artists = artist_links::songs(&sources, convert_flac);
                 let mut cache = match &state {
                     Some(state) => Cache::open(artist_links::cache::path(state))?,

@@ -152,6 +152,7 @@ async fn deletion_id_errors_remain_runtime_errors_before_engine_effects() {
             device: crate::engine::DeviceConfig::default(),
             deadline: None,
             cancelled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            artists: crate::engine::default_artist_settings,
         },
         |_| panic!("invalid deletion IDs must fail before engine effects"),
     );
@@ -731,6 +732,50 @@ fn pull_takes_tracks_into_a_directory_and_config_sets_the_library() {
             setting: super::ConfigCommand::Library { directory: None }
         }
     ));
+    for (args, expected) in [
+        (&["album-artist"][..], None),
+        (&["album-artist", "tags"], Some("tags")),
+        (&["album-artist", "shared"], Some("shared")),
+    ] {
+        let command = Cli::try_parse_from(["tool", "config"].iter().chain(args))
+            .unwrap()
+            .command;
+        let Command::Config {
+            setting: super::ConfigCommand::AlbumArtist { mode },
+        } = command
+        else {
+            panic!("{args:?}");
+        };
+        let mode =
+            mode.map(|m| crate::engine::planning::artists::AlbumArtistMode::from(m).as_str());
+        assert_eq!(mode, expected, "{args:?}");
+    }
+    for bad in [
+        &["album-artist", "everyone"][..],
+        &["album-artist", "tags", "shared"],
+    ] {
+        assert!(
+            Cli::try_parse_from(["tool", "config"].iter().chain(bad)).is_err(),
+            "{bad:?}"
+        );
+    }
+    for (args, expected) in [
+        (&["artist-separator"][..], None),
+        (&["artist-separator", " & "], Some(" & ")),
+        (&["artist-separator", "; "], Some("; ")),
+        (&["artist-separator", "- "], Some("- ")),
+    ] {
+        let command = Cli::try_parse_from(["tool", "config"].iter().chain(args))
+            .unwrap()
+            .command;
+        let Command::Config {
+            setting: super::ConfigCommand::ArtistSeparator { text },
+        } = command
+        else {
+            panic!("{args:?}");
+        };
+        assert_eq!(text.as_deref(), expected, "{args:?}");
+    }
 }
 
 #[test]
@@ -989,5 +1034,127 @@ fn config_subcommands_keep_short_about_and_full_long_about() {
     assert!(
         artist_long.contains("list the artists set by hand"),
         "{artist_long}"
+    );
+
+    let album_artist = config
+        .find_subcommand("album-artist")
+        .expect("album-artist subcommand");
+    let album_artist_about = album_artist
+        .get_about()
+        .expect("album-artist about")
+        .to_string();
+    let album_artist_long = album_artist
+        .get_long_about()
+        .expect("album-artist long_about")
+        .to_string();
+    assert!(
+        album_artist_about.len() <= 160,
+        "album-artist about too long ({} chars): {album_artist_about}",
+        album_artist_about.len()
+    );
+    assert!(
+        album_artist_long.contains("one artist they all share"),
+        "{album_artist_long}"
+    );
+    assert!(
+        album_artist_long.contains("album-artist tag"),
+        "{album_artist_long}"
+    );
+
+    let separator = config
+        .find_subcommand("artist-separator")
+        .expect("artist-separator subcommand");
+    let separator_about = separator
+        .get_about()
+        .expect("artist-separator about")
+        .to_string();
+    assert!(
+        separator_about.len() <= 160,
+        "artist-separator about too long ({} chars): {separator_about}",
+        separator_about.len()
+    );
+}
+
+#[test]
+fn album_artist_lines_name_the_album_the_artist_and_why() {
+    use crate::engine::planning::additive::{AlbumArtistLine, ArtistsPlan};
+    use crate::engine::planning::artists::Rule;
+    let line = |album: &str, artist: &str, rule, tracks| {
+        let paths: Vec<String> = (1..=tracks)
+            .map(|n| format!("{album}/{n:02}.m4a"))
+            .collect();
+        AlbumArtistLine {
+            album: album.into(),
+            album_artist: artist.into(),
+            rule,
+            tracks,
+            moved: paths.len(),
+            moved_paths: paths.clone(),
+            paths,
+        }
+    };
+    let plan = ArtistsPlan {
+        album_artist: Default::default(),
+        separator: "; ".into(),
+        albums: vec![
+            line("Zq Album", "Zq Main", Rule::Common, 3),
+            line("Zq Lone", "Zq Main", Rule::Common, 1),
+            line("Zq Joined", "Zq Band", Rule::PhoneAlbum, 2),
+            line("Zq Mixed", "Zq Solo", Rule::FirstListed, 1),
+        ],
+    };
+    // Only albums with a track this run adds or updates are shown: not
+    // "Zq Quiet", whose tracks the phone has as they should be.
+    let mut plan = plan;
+    plan.albums
+        .push(line("Zq Quiet", "Zq Main", Rule::Common, 2));
+    // Shown too: an album whose tracks the group rules leave where they are.
+    plan.albums
+        .push(line("Zq Waiting", "Zq Band", Rule::Common, 2));
+    // Mixed album: a non-moving track is updated while the only moving track
+    // is held by group rules; the inline `later` hint must still appear.
+    plan.albums.push(AlbumArtistLine {
+        album: "Zq Half".into(),
+        album_artist: "Zq Band".into(),
+        rule: Rule::Common,
+        tracks: 2,
+        moved: 1,
+        paths: vec!["Zq Half/01.m4a".into(), "Zq Half/02.m4a".into()],
+        moved_paths: vec!["Zq Half/02.m4a".into()],
+    });
+    // Mixed album where only the non-moving track is updated and the moving
+    // track is already kept (none waiting): no `later` hint.
+    plan.albums.push(AlbumArtistLine {
+        album: "Zq Settled".into(),
+        album_artist: "Zq Band".into(),
+        rule: Rule::Common,
+        tracks: 2,
+        moved: 1,
+        paths: vec!["Zq Settled/01.m4a".into(), "Zq Settled/02.m4a".into()],
+        moved_paths: vec!["Zq Settled/02.m4a".into()],
+    });
+    let sent: std::collections::BTreeSet<&str> = [
+        "Zq Album/03.m4a",
+        "Zq Lone/01.m4a",
+        "Zq Joined/01.m4a",
+        "Zq Mixed/01.m4a",
+        "Zq Half/01.m4a",
+        "Zq Settled/01.m4a",
+        "Zq Elsewhere/01.m4a",
+    ]
+    .into();
+    let mut out = Vec::new();
+    let waiting: std::collections::BTreeSet<&str> =
+        ["Zq Waiting/01.m4a", "Zq Waiting/02.m4a", "Zq Half/02.m4a"].into();
+    super::write_album_artists(&mut out, &plan, &sent, &waiting).unwrap();
+    assert_eq!(
+        String::from_utf8(out).unwrap(),
+        "ALBUM ARTIST \"Zq Album\": 3 songs under \"Zq Main\", the artist they all list.\n\
+         ALBUM ARTIST \"Zq Lone\": 1 song under \"Zq Main\", its artist.\n\
+         ALBUM ARTIST \"Zq Joined\": 2 songs under \"Zq Band\", as the album on the phone.\n\
+         ALBUM ARTIST \"Zq Mixed\": 1 song under \"Zq Solo\", the first artist listed (the songs share none).\n\
+         ALBUM ARTIST \"Zq Waiting\": 2 songs under \"Zq Band\", the artist they all list. The phone keeps them where they are for now; see SKIP below.\n\
+         ALBUM ARTIST \"Zq Half\": 2 songs under \"Zq Band\", the artist they all list. The phone keeps them where they are for now; see SKIP below.\n\
+         ALBUM ARTIST \"Zq Settled\": 2 songs under \"Zq Band\", the artist they all list.\n"
     );
 }

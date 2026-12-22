@@ -334,8 +334,8 @@ where
         let mut managed_preservation_required = false;
         let catalog_proof=match attempt.prepared.kind {
             AttemptKind::Insert=> {
-                let source=metadata::read(&spool)?;held.check()?;
-                let (album,artist)=insert_groups(&attempt.prepared.operation)?;
+                let (credits,album,artist)=insert_groups_and_credits(&attempt.prepared.operation)?;
+                let source=crate::engine::planning::source_collection::read_alac(&spool,Some(&credits))?;held.check()?;
                 let mut planner=Planner::new(&retained.before,&BTreeSet::new());
                 let planned=planner.plan(&source,CandidateIds {track:attempt.prepared.content.track_pid,album:Some(album),artist:Some(artist)})?;
                 ensure!(planned.album_pid()==album&&planned.artist_pid()==artist,"retained insertion grouping differs");
@@ -1335,7 +1335,13 @@ pub(crate) fn verify_transcript(
     ended.context("retained successful terminal missing")
 }
 
-fn insert_groups(operation: &[u8]) -> Result<(u64, u64)> {
+/// The artist fields and group PIDs an insertion sent. Its permanent source's
+/// tags are projected with those credits when the operation is rebuilt:
+/// rustunes chose them with the source's album, so the file alone does not
+/// hold them.
+fn insert_groups_and_credits(
+    operation: &[u8],
+) -> Result<(music_protocol::media::credits::Credits, u64, u64)> {
     let value: Value = plist::from_bytes(operation)?;
     let ops = dict(&value)?
         .get("operations")
@@ -1343,7 +1349,14 @@ fn insert_groups(operation: &[u8]) -> Result<(u64, u64)> {
         .context("operation list missing")?;
     ensure!(ops.len() == 2, "unsupported insertion operation count");
     let item = child(dict(&ops[1])?, "item")?;
-    Ok((pid(item, "album_pid")?, pid(item, "artist_pid")?))
+    let optional = |key: &str| item.get(key).and_then(Value::as_string).map(str::to_owned);
+    let credits = music_protocol::media::credits::Credits {
+        artist: text(item, "artist")?.to_owned(),
+        sort_artist: optional("sort_artist"),
+        album_artist: optional("album_artist"),
+        sort_album_artist: optional("sort_album_artist"),
+    };
+    Ok((credits, pid(item, "album_pid")?, pid(item, "artist_pid")?))
 }
 fn operation_time(operation: &[u8]) -> Result<SystemTime> {
     let value: Value = plist::from_bytes(operation)?;

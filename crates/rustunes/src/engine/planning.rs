@@ -72,6 +72,7 @@ impl PlanResult {
 
 pub(super) fn run(request: PlanRequest<'_>, engine: &Engine) -> Result<PlanResult> {
     engine.check()?;
+    engine.artist_settings()?;
     if let Some(output) = request.output {
         ensure!(
             !output.try_exists()?,
@@ -98,6 +99,7 @@ pub(super) fn run(request: PlanRequest<'_>, engine: &Engine) -> Result<PlanResul
         Ok(())
     })?;
     sources.apply_plan_options(request.plan_options);
+    engine.assign_credits(&mut sources, request.add_only.then_some(&snapshot.catalog))?;
     let candidates = candidates::generate(&sources, &snapshot.catalog, journal.as_ref())?;
     engine.emit(Event::ComparingSources)?;
     let plan = additive::build_from_snapshot(
@@ -139,6 +141,7 @@ pub(super) fn run(request: PlanRequest<'_>, engine: &Engine) -> Result<PlanResul
 
 pub(crate) mod additive;
 pub(crate) mod artist_links;
+pub(crate) mod artists;
 pub(crate) mod candidates;
 pub(crate) mod change;
 pub(crate) mod collections;

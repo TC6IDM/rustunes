@@ -617,7 +617,7 @@ fn a_conversion_that_is_gone_is_made_again_only_as_the_file_sent() {
     // The directory went with its last file.
     assert!(!directory.path().exists());
     let directory = Directory::create_in(&temp.0).unwrap();
-    let again = reconvert(&converted.conversion, &sent, &directory).unwrap();
+    let again = reconvert(&converted.conversion, &sent, None, &directory).unwrap();
     assert_eq!(fs::read(&again).unwrap(), bytes);
     // Settling removes it, and its directory with it; the run's own cleanup
     // then finds that directory gone, and a file already gone is no error.
@@ -632,11 +632,17 @@ fn a_conversion_that_is_gone_is_made_again_only_as_the_file_sent() {
         ffmpeg: "ffmpeg version 0".into(),
         ..converted.conversion.clone()
     };
-    assert!(failure(reconvert(&other, &sent, &directory)).contains("FFmpeg is now"));
+    assert!(failure(reconvert(&other, &sent, None, &directory)).contains("FFmpeg is now"));
     let mut elsewhere = sent.clone();
     elsewhere.full_file_sha256 = [7; 32];
     assert!(
-        failure(reconvert(&converted.conversion, &elsewhere, &directory)).contains("another file")
+        failure(reconvert(
+            &converted.conversion,
+            &elsewhere,
+            None,
+            &directory
+        ))
+        .contains("another file")
     );
     assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 0);
     let retagged = flac(
@@ -647,7 +653,49 @@ fn a_conversion_that_is_gone_is_made_again_only_as_the_file_sent() {
         Some("cover.jpg"),
     );
     fs::rename(&retagged, &path).unwrap();
-    assert!(failure(reconvert(&converted.conversion, &sent, &directory)).contains("changed since"));
+    assert!(
+        failure(reconvert(&converted.conversion, &sent, None, &directory))
+            .contains("changed since")
+    );
+}
+
+#[test]
+fn a_conversion_with_credits_holds_them_and_is_made_again_only_with_them() {
+    let ffmpeg = require_ffmpeg().unwrap();
+    let temp = Temp::new();
+    let path = flac(&temp, "credited.flac", &["-ac", "2"], &TAGS, None);
+    let credits = music_protocol::media::credits::Credits {
+        artist: "Zq Main; Zq Guest".into(),
+        sort_artist: None,
+        album_artist: Some("Zq Main".into()),
+        sort_album_artist: None,
+    };
+    let mut read = music_protocol::media::mpeg::read(&path).unwrap();
+    read.credits = Some(credits.clone());
+    let prepared = PreparedSource::read_expected(&path, &read).unwrap();
+    let directory = Directory::create_in(&temp.0).unwrap();
+    let converted = convert(&ffmpeg, &path, &prepared, &directory).unwrap();
+    // The ALAC's tags say the credits, and its reading projects with them.
+    assert_eq!(converted.metadata.credits(), Some(&credits));
+    let tags = music_protocol::media::metadata::read(&converted.path).unwrap();
+    let projected = tags.projected().unwrap();
+    assert_eq!(
+        (projected.artist, projected.album_artist),
+        ("Zq Main; Zq Guest", Some("Zq Main"))
+    );
+    let sent: music_protocol::media::fingerprint::TransferredSource =
+        converted.fingerprint.clone().into();
+    let bytes = fs::read(&converted.path).unwrap();
+    remove_left(&converted.path).unwrap();
+    let directory = Directory::create_in(&temp.0).unwrap();
+    // Without the credits the tags differ, and so does the file.
+    assert!(
+        failure(reconvert(&converted.conversion, &sent, None, &directory)).contains("another file")
+    );
+    let again = reconvert(&converted.conversion, &sent, Some(&credits), &directory).unwrap();
+    assert_eq!(fs::read(&again).unwrap(), bytes);
+    remove_left(&again).unwrap();
+    directory.finish().unwrap();
 }
 
 #[test]

@@ -103,6 +103,9 @@ pub struct ChangePlan {
     /// album artist's new M4A songs send.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub apple_music_artist_ids: super::ArtistIds,
+    /// The artist settings the sync's tracks are credited under, and the
+    /// albums whose tracks go under an artist their tags alone would not give.
+    pub artists: additive::ArtistsPlan,
     pub source_root: String,
     pub selection: Scope,
     pub device_sha256: String,
@@ -172,6 +175,9 @@ pub struct Addition {
     pub codec: &'static str,
     pub title: Option<String>,
     pub artist: Option<String>,
+    /// The album artist sent, when one is sent separately from `artist`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub album_artist: Option<String>,
     pub album: Option<String>,
     pub has_cover: bool,
     /// Why a source that holds pictures goes without a cover.
@@ -197,6 +203,9 @@ pub struct Skipped {
     pub reason: String,
     /// The planner's full refusal.
     pub detail: String,
+    /// What left it out, where `code` alone does not say.
+    #[serde(skip)]
+    pub cause: additive::SkipCause,
 }
 
 #[derive(Serialize)]
@@ -233,7 +242,15 @@ impl ChangePlan {
             additions: self
                 .additions
                 .iter()
-                .map(|a| (a.relative_path.clone(), a.source_file_sha256.clone()))
+                .map(|a| {
+                    (
+                        a.relative_path.clone(),
+                        PinnedAddition {
+                            source_file_sha256: a.source_file_sha256.clone(),
+                            album_artist: a.album_artist.clone().or_else(|| a.artist.clone()),
+                        },
+                    )
+                })
                 .collect(),
             updates: self
                 .updates
@@ -244,16 +261,50 @@ impl ChangePlan {
     }
 }
 
+/// What a saved plan pins for one addition: its file bytes digest and the
+/// album artist it is filed under (`album_artist`, else `artist`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PinnedAddition {
+    pub source_file_sha256: Option<String>,
+    pub album_artist: Option<String>,
+}
+
 /// The actions a saved plan holds each step to: the removal selects exactly
 /// `removals` (for a changed-audio replacement, each replaced by its source),
 /// and the sync after it adds exactly `additions` (each source path with the
-/// SHA-256 of its file) and sends exactly `updates`, each with no conflict.
+/// SHA-256 of its file and the album artist it is filed under) and sends
+/// exactly `updates`, each with no conflict.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Pinned {
     pub removals: BTreeSet<u64>,
     pub replaced_by: BTreeMap<u64, String>,
-    pub additions: BTreeMap<String, Option<String>>,
+    pub additions: BTreeMap<String, PinnedAddition>,
     pub updates: BTreeMap<String, Value>,
+}
+
+/// The artist and album artist an addition row sends, from its projected
+/// fields or (for a non-ALAC row) its credits and tags.
+fn sent_artists(row: &additive::SourceDecision) -> (Option<String>, Option<String>) {
+    if let Some(p) = &row.projected {
+        return (Some(p.artist.clone()), p.album_artist.clone());
+    }
+    if let Some(s) = &row.mp3 {
+        if let Some(c) = s.credits.as_ref().filter(|c| !c.artist.is_empty()) {
+            return (Some(c.artist.clone()), c.album_artist.clone());
+        }
+        let first = |values: &[String]| {
+            music_protocol::media::metadata::tag_values(values)
+                .next()
+                .map(str::to_owned)
+        };
+        return (first(&s.metadata.artist), first(&s.metadata.album_artist));
+    }
+    (None, None)
+}
+
+fn addition_album_artist(row: &additive::SourceDecision) -> Option<String> {
+    let (artist, album_artist) = sent_artists(row);
+    album_artist.or(artist)
 }
 
 impl Pinned {
@@ -264,9 +315,13 @@ impl Pinned {
         for row in &plan.sources {
             match &row.decision {
                 Decision::Add { .. } => {
-                    pinned
-                        .additions
-                        .insert(row.relative_path.clone(), row.source_file_sha256.clone());
+                    pinned.additions.insert(
+                        row.relative_path.clone(),
+                        PinnedAddition {
+                            source_file_sha256: row.source_file_sha256.clone(),
+                            album_artist: addition_album_artist(row),
+                        },
+                    );
                 }
                 Decision::Update { .. } => {
                     pinned.updates.insert(
@@ -320,9 +375,19 @@ impl Pinned {
     }
     /// The sync after the removal, planned from fresh state, before it sends.
     pub(crate) fn check_sync(&self, plan: &additive::Plan) -> Result<()> {
-        let addition = |path: &str, sha: &Option<String>| match sha {
-            Some(sha) => format!("{path} (file {})", &sha[..sha.len().min(12)]),
-            None => path.to_owned(),
+        let addition = |path: &str, pin: &PinnedAddition| {
+            let mut parts = Vec::new();
+            if let Some(sha) = &pin.source_file_sha256 {
+                parts.push(format!("file {}", &sha[..sha.len().min(12)]));
+            }
+            if let Some(album_artist) = &pin.album_artist {
+                parts.push(format!("album artist {album_artist:?}"));
+            }
+            if parts.is_empty() {
+                path.to_owned()
+            } else {
+                format!("{path} ({})", parts.join(", "))
+            }
         };
         let mut additions = BTreeSet::new();
         let mut updates = BTreeSet::new();
@@ -330,7 +395,13 @@ impl Pinned {
         for row in &plan.sources {
             match &row.decision {
                 Decision::Add { .. } => {
-                    additions.insert(addition(&row.relative_path, &row.source_file_sha256));
+                    additions.insert(addition(
+                        &row.relative_path,
+                        &PinnedAddition {
+                            source_file_sha256: row.source_file_sha256.clone(),
+                            album_artist: addition_album_artist(row),
+                        },
+                    ));
                 }
                 Decision::Update { .. } => {
                     updates.insert(format!(
@@ -349,7 +420,7 @@ impl Pinned {
         let planned_additions: BTreeSet<String> = self
             .additions
             .iter()
-            .map(|(path, sha)| addition(path, sha))
+            .map(|(path, pin)| addition(path, pin))
             .collect();
         let planned_updates: BTreeSet<String> = self
             .updates
@@ -428,6 +499,7 @@ pub struct Planned {
 /// bytes saved.
 pub(crate) fn run(request: Request<'_>, engine: &Engine) -> Result<Planned> {
     engine.check()?;
+    engine.artist_settings()?;
     if let Some(output) = request.output {
         ensure!(
             !output.try_exists()?,
@@ -523,6 +595,7 @@ pub(crate) fn load(
         exclude: selectors(&scope["exclude"])?,
     };
     let plan_options = super::PlanOptions::from_saved_plan(&saved)?;
+    saved_plan::planned_artists(&saved, &engine.artist_settings()?)?;
     engine.emit(Event::ReadingSavedSnapshot)?;
     let saved_snapshot = snapshot::open(snapshot_path)?;
     let identity = Identity::for_saved_device(
@@ -586,6 +659,7 @@ pub(crate) fn build(
     journal: Option<JournalEvidence<'_>>,
     engine: &Engine,
 ) -> Result<ChangePlan> {
+    let artist_settings = engine.artist_settings()?;
     // Unfinished work leaves no state to plan from; name it and how it ends.
     if let Some(journal) = journal {
         let journal = journal.journal;
@@ -623,6 +697,53 @@ pub(crate) fn build(
         Ok(())
     })?;
     sources.apply_plan_options(plan_options);
+    // Mirror-removal selection (`Request::Missing`) inspects only journal
+    // origins and encoded audio, not artist credits, so it can run before
+    // crediting and let `--add-remove` credit additions against the
+    // post-removal phone albums.
+    let missing_removal = if matches!(action, Action::RemoveMissing | Action::AddRemove)
+        && let Some(journal) = journal
+    {
+        let origins = crate::engine::execution::delete::missing_origins(
+            journal.journal,
+            journal.identity,
+            &selected,
+            &engine.control(1800),
+        )?;
+        let gone = origins.values().any(|o| matches!(o, Origin::Missing(_)));
+        let removal = removal::build(
+            &saved.catalog,
+            &saved.index,
+            &saved.identity,
+            Some(journal),
+            removal::Request::Missing {
+                sources: gone.then_some(&sources),
+                origins: &origins,
+            },
+        )?;
+        Some((origins, removal))
+    } else {
+        None
+    };
+    let slated_removals: BTreeSet<u64> = missing_removal
+        .as_ref()
+        .map(|(_, removal)| {
+            removal
+                .tracks
+                .iter()
+                .filter(|t| t.decision == removal::Decision::ProposedRemoval)
+                .map(|t| u64::from_str_radix(&t.track_id, 16))
+                .collect::<std::result::Result<BTreeSet<_>, _>>()
+        })
+        .transpose()?
+        .unwrap_or_default();
+    // `--add-remove` syncs add-only, as `push` does, so its new tracks join the
+    // phone's remaining post-removal albums as a push's would.
+    sources.assign_credits_excluding(
+        &artist_settings,
+        matches!(action, Action::AddRemove).then_some(&saved.catalog),
+        &slated_removals,
+    );
     let candidates = candidates::generate(&sources, &saved.catalog, journal.map(|j| j.journal))?;
     engine.emit(Event::ComparingSources)?;
     let sync = additive::build_from_snapshot(
@@ -662,24 +783,7 @@ pub(crate) fn build(
     let mut refused = BTreeSet::new();
     match action {
         Action::RemoveMissing | Action::AddRemove => {
-            if let Some(journal) = journal {
-                let origins = crate::engine::execution::delete::missing_origins(
-                    journal.journal,
-                    journal.identity,
-                    &selected,
-                    &engine.control(1800),
-                )?;
-                let gone = origins.values().any(|o| matches!(o, Origin::Missing(_)));
-                let removal = removal::build(
-                    &saved.catalog,
-                    &saved.index,
-                    &saved.identity,
-                    Some(journal),
-                    removal::Request::Missing {
-                        sources: gone.then_some(&sources),
-                        origins: &origins,
-                    },
-                )?;
+            if let Some((origins, removal)) = missing_removal {
                 blockers.extend(removal.blockers.iter().map(|b| format!("removal: {b}")));
                 for track in &removal.tracks {
                     match track.decision {
@@ -711,6 +815,10 @@ pub(crate) fn build(
         Action::ReplaceChanged => {
             for (track, source) in replace::replacements(&sync)? {
                 let cause = match row(&source).map(|r| &r.decision) {
+                    Some(Decision::Skip {
+                        cause: additive::SkipCause::GroupRules,
+                        ..
+                    }) => "group_moved",
                     Some(Decision::Skip {
                         code: "metadata_update_needs_replacement",
                         ..
@@ -819,25 +927,26 @@ pub(crate) fn build(
         .iter()
         .filter_map(|r| r.replaced_by.as_deref().map(|s| (s, r.track_id.clone())))
         .collect();
-    // An MP3 row carries its tags, not projected fields; an empty value is
-    // none, as its projection takes it.
-    let names = |row: &additive::SourceDecision| match (&row.projected, &row.mp3) {
-        (Some(p), _) => [
-            Some(p.title.clone()),
-            Some(p.artist.clone()),
-            Some(p.album.clone()),
-        ],
-        (None, Some(s)) => {
-            [&s.metadata.title, &s.metadata.artist, &s.metadata.album].map(|values| {
-                music_protocol::media::metadata::tag_values(values)
-                    .next()
-                    .map(str::to_owned)
-            })
-        }
-        (None, None) => [None, None, None],
+    // An MP3 row carries its tags (and credits), not projected fields; an
+    // empty value is none, as its projection takes it.
+    let names = |row: &additive::SourceDecision| {
+        let (artist, album_artist) = sent_artists(row);
+        let (title, album) = match (&row.projected, &row.mp3) {
+            (Some(p), _) => (Some(p.title.clone()), Some(p.album.clone())),
+            (None, Some(s)) => {
+                let first = |values: &[String]| {
+                    music_protocol::media::metadata::tag_values(values)
+                        .next()
+                        .map(str::to_owned)
+                };
+                (first(&s.metadata.title), first(&s.metadata.album))
+            }
+            (None, None) => (None, None),
+        };
+        [title, artist, album_artist, album]
     };
     let addition = |row: &additive::SourceDecision| {
-        let [title, artist, album] = names(row);
+        let [title, artist, album_artist, album] = names(row);
         Addition {
             relative_path: row.relative_path.clone(),
             file_bytes: row.source_file_bytes,
@@ -849,6 +958,7 @@ pub(crate) fn build(
             },
             title,
             artist,
+            album_artist,
             album,
             has_cover: match &row.artwork {
                 ArtworkDecision::PreservedExistingTrack {
@@ -929,11 +1039,13 @@ pub(crate) fn build(
                 code,
                 reason,
                 message,
+                cause,
             } => Some(Skipped {
                 relative_path: row.relative_path.clone(),
                 code,
                 reason: reason.clone(),
                 detail: message.clone(),
+                cause: *cause,
             }),
             _ => None,
         })
@@ -956,6 +1068,7 @@ pub(crate) fn build(
         action: action.as_str(),
         convert_flac: plan_options.convert_flac,
         apple_music_artist_ids: plan_options.apple_music_artist_ids.clone(),
+        artists: sync.artists.clone(),
         source_root: root.to_string_lossy().into_owned(),
         selection,
         device_sha256: hex(&saved.identity.device_identifier_sha256),

@@ -12,6 +12,7 @@ fn observer_error_stops_planning_before_reading_the_snapshot() {
             device: DeviceConfig::default(),
             deadline: None,
             cancelled: Arc::new(AtomicBool::new(false)),
+            artists: || Ok(Default::default()),
         },
         |event| match event {
             Event::ReadingSavedSnapshot => anyhow::bail!("frontend output closed"),

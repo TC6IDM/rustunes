@@ -179,6 +179,19 @@ enum ConfigCommand {
         #[arg(value_name = "ID|none|auto")]
         value: Option<String>,
     },
+    /// Choose the album artist songs are listed under: `shared` (the default) or `tags`; without a value, print it.
+    ///
+    /// `shared` lists an album's songs under the one artist they all share, without changing the files; `tags` uses each file's album-artist tag.
+    AlbumArtist {
+        #[arg(value_enum)]
+        mode: Option<AlbumArtistArg>,
+    },
+    /// Set the text placed between the artists of a song, "; " by default. Without TEXT, print it.
+    ArtistSeparator {
+        /// The text, such as "; " or " & ", with its spaces and without letters or digits; quote it.
+        #[arg(allow_hyphen_values = true)]
+        text: Option<String>,
+    },
 }
 
 #[derive(Clone, Copy, clap::ValueEnum)]
@@ -187,6 +200,23 @@ enum OnOff {
     On,
     #[value(alias = "false")]
     Off,
+}
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum AlbumArtistArg {
+    /// The songs of an album are listed under the one artist they all share.
+    Shared,
+    /// Each song is listed under its file's album-artist tag, or under all its artists without one.
+    Tags,
+}
+
+impl From<AlbumArtistArg> for crate::engine::planning::artists::AlbumArtistMode {
+    fn from(arg: AlbumArtistArg) -> Self {
+        match arg {
+            AlbumArtistArg::Shared => Self::Shared,
+            AlbumArtistArg::Tags => Self::Tags,
+        }
+    }
 }
 
 // Parsed once per run.
@@ -718,6 +748,11 @@ async fn run_parsed(cli: Cli) -> Result<ExitCode> {
             )
         })?;
     }
+    // The artist settings, read once for every command that uses them, before
+    // lookups, Wi-Fi discovery, source warming or reaching the phone.
+    let artist_settings = uses_artist_settings(&cli.command)
+        .then(config::artists)
+        .transpose()?;
     let deletion_json = match &cli.command {
         Command::Prune { options, .. }
         | Command::Delete { options, .. }
@@ -735,6 +770,7 @@ async fn run_parsed(cli: Cli) -> Result<ExitCode> {
         &cli.command,
         default_state_directory().ok(),
         convert_flac,
+        artist_settings.as_ref(),
         event_observer(deletion_json),
     )
     .await?;
@@ -756,7 +792,7 @@ async fn run_parsed(cli: Cli) -> Result<ExitCode> {
         )?;
     }
     let find_first = device.is_wifi() && reaches_phone(&cli.command);
-    let engine = configured_engine_output(device, deletion_json);
+    let engine = configured_engine_output(device, deletion_json, artist_settings);
     if find_first && machine::enabled() {
         machine::phase("find_device", Some("Finding the phone over Wi-Fi".into()))?;
     }
@@ -951,6 +987,19 @@ fn adds_songs(command: &Command) -> bool {
     )
 }
 
+/// Commands that send, plan, validate or prune tracks under the artist settings.
+fn uses_artist_settings(command: &Command) -> bool {
+    matches!(
+        command,
+        Command::Sync { .. }
+            | Command::Push { .. }
+            | Command::Plan { .. }
+            | Command::Apply { .. }
+            | Command::Prune { .. }
+            | Command::Validate { .. }
+    )
+}
+
 /// What `--flac-to-alac`, which earlier versions took, is refused with.
 const FLAC_TO_ALAC_REPLACED: &str = "`--flac-to-alac` is now a setting: turn it on once with `rustunes config convert-flac on`, then run the command without `--flac-to-alac`";
 
@@ -1089,9 +1138,6 @@ fn usb_config(selected: Option<String>) -> Result<engine::DeviceConfig> {
             .locked_in(phone_locks()),
     )
 }
-fn configured_engine() -> Result<engine::Engine> {
-    Ok(configured_engine_output(usb_config(None)?, false))
-}
 fn event_observer(
     deletion_json: bool,
 ) -> impl for<'a> Fn(engine::Event<'a>) -> Result<()> + Send + Sync + 'static {
@@ -1104,15 +1150,24 @@ fn event_observer(
         }
     }
 }
-fn configured_engine_output(device: engine::DeviceConfig, deletion_json: bool) -> engine::Engine {
-    engine::Engine::new(
+fn configured_engine_output(
+    device: engine::DeviceConfig,
+    deletion_json: bool,
+    artist_settings: Option<engine::ArtistSettings>,
+) -> engine::Engine {
+    let engine = engine::Engine::new(
         engine::Config {
             device,
             deadline: None,
             cancelled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            artists: config::artists,
         },
         event_observer(deletion_json),
-    )
+    );
+    match artist_settings {
+        Some(settings) => engine.with_artist_settings(settings),
+        None => engine,
+    }
 }
 
 /// Run the parsed command; `convert_flac` is the convert-flac setting
@@ -1306,6 +1361,7 @@ async fn dispatch(
             recursive,
         } => {
             let library = config::library()?;
+            engine.artist_settings()?;
             let state = state_dir.map(Ok).unwrap_or_else(default_state_directory)?;
             let selection = source_collection::SelectionOptions {
                 recursive,
@@ -1533,6 +1589,12 @@ async fn dispatch(
                     value,
                 },
         } => config::set_artist_link(album_artist.as_deref(), value.as_deref())?,
+        Command::Config {
+            setting: ConfigCommand::AlbumArtist { mode },
+        } => config::set_album_artist(mode.map(Into::into))?,
+        Command::Config {
+            setting: ConfigCommand::ArtistSeparator { text },
+        } => config::set_artist_separator(text.as_deref())?,
         Command::Artwork {
             file,
             snapshot,
@@ -1674,10 +1736,10 @@ async fn dispatch(
                 )
                 .await?;
             change_plan::outcome(outcome)?;
-            return Ok(if outcome == engine::ChangeApplyOutcome::Cancelled {
-                ExitCode::from(3)
-            } else {
+            return Ok(if outcome.succeeded() {
                 ExitCode::SUCCESS
+            } else {
+                ExitCode::from(3)
             });
         }
         Command::Plan {
@@ -1718,9 +1780,11 @@ async fn dispatch(
             } else {
                 None
             };
+            let engine = engine.clone();
             let success = tokio::task::spawn_blocking(move || {
                 if let Some(action) = change {
                     return change_plan::plan(
+                        &engine,
                         engine::ChangePlanRequest {
                             action,
                             source: &path,
@@ -1734,6 +1798,7 @@ async fn dispatch(
                     );
                 }
                 plan_command(
+                    &engine,
                     &path,
                     &snapshot,
                     journal.as_deref(),
@@ -1886,6 +1951,8 @@ async fn dispatch(
             output.flush()?;
         }
         Command::Validate { file, json, decode } => {
+            // As `push FILE` would send it: its artists credited alone.
+            let artists = engine.artist_settings()?;
             if decode {
                 let line = "Validating source and decoding audio with FFmpeg...";
                 if machine::enabled() {
@@ -1895,7 +1962,15 @@ async fn dispatch(
                 }
             }
             let report = tokio::task::spawn_blocking(move || {
-                crate::engine::planning::source_validation::inspect(&file, decode)
+                let credits =
+                    crate::engine::planning::source_collection::SourceCollection::credits_alone(
+                        &file, &artists,
+                    );
+                crate::engine::planning::source_validation::inspect_credited(
+                    &file,
+                    decode,
+                    credits.as_ref(),
+                )
             })
             .await
             .context("local validation task failed")?;
@@ -2075,6 +2150,7 @@ async fn verify_command(
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn plan_command(
+    engine: &engine::Engine,
     path: &std::path::Path,
     saved: &std::path::Path,
     journal_path: Option<&std::path::Path>,
@@ -2084,7 +2160,6 @@ pub(crate) fn plan_command(
     add_only: bool,
     plan_options: &engine::PlanOptions,
 ) -> Result<bool> {
-    let engine = configured_engine()?;
     let result = engine.plan(engine::PlanRequest {
         source: path,
         snapshot: saved,
@@ -2137,6 +2212,7 @@ pub(crate) fn plan_report(result: &engine::PlanResult) -> serde_json::Value {
                 code,
                 reason,
                 message,
+                ..
             } => actions.push(json!({
                 "action": "skip",
                 "path": path,
@@ -2162,6 +2238,9 @@ pub(crate) fn plan_report(result: &engine::PlanResult) -> serde_json::Value {
         }
         if let Some(bytes) = source.cover_resent(result.add_only) {
             actions.push(json!({"action": "send_cover", "path": path, "bytes": bytes}));
+        }
+        if let Some(bytes) = source.album_cover() {
+            actions.push(json!({"action": "send_album_cover", "path": path, "bytes": bytes}));
         }
     }
     json!({
@@ -2313,6 +2392,32 @@ pub(crate) fn write_plan(
             "Additive plan: {adds} additions, {keeps} matched, {updates} updates, {conflicts} conflicts{skipped}, 0 deletions"
         )?;
         write_artwork_recent_disclosure(out, plan)?;
+        let sent: std::collections::BTreeSet<&str> = plan
+            .sources
+            .iter()
+            .filter(|row| {
+                matches!(
+                    row.decision,
+                    additive::Decision::Add { .. } | additive::Decision::Update { .. }
+                )
+            })
+            .map(|row| row.relative_path.as_str())
+            .collect();
+        let waiting: std::collections::BTreeSet<&str> = plan
+            .sources
+            .iter()
+            .filter(|row| {
+                matches!(
+                    row.decision,
+                    additive::Decision::Skip {
+                        cause: additive::SkipCause::GroupRules,
+                        ..
+                    }
+                )
+            })
+            .map(|row| row.relative_path.as_str())
+            .collect();
+        write_album_artists(out, &plan.artists, &sent, &waiting)?;
         writeln!(
             out,
             "Saved snapshot revision {}; execution requires fresh device checks.",
@@ -2382,6 +2487,13 @@ pub(crate) fn write_plan(
                     source.relative_path
                 )?;
             }
+            if let Some(bytes) = source.album_cover() {
+                writeln!(
+                    out,
+                    "COVER {:?}: send the cover again ({bytes} bytes) for its album, which shows none",
+                    source.relative_path
+                )?;
+            }
         }
         let resent = plan
             .sources
@@ -2392,6 +2504,17 @@ pub(crate) fn write_plan(
             writeln!(
                 out,
                 "Covers sent again: {resent}, one phone session each; `rustunes pull` first keeps those it reads back as the expected image."
+            )?;
+        }
+        let album_covers = plan
+            .sources
+            .iter()
+            .filter(|source| source.album_cover().is_some())
+            .count();
+        if album_covers > 0 {
+            writeln!(
+                out,
+                "Album covers sent: {album_covers}, one phone session each."
             )?;
         }
         for blocker in &plan.journal_blockers {
@@ -2406,6 +2529,54 @@ pub(crate) fn write_plan(
         writeln!(
             out,
             "Artwork status and complete field differences are included in --json or --output."
+        )?;
+    }
+    Ok(())
+}
+
+/// One line for each album whose tracks go under an artist their tags alone
+/// would not give them (`rustunes config album-artist`), among the albums
+/// with a track in `sent`, the sources this run adds or updates, or in
+/// `waiting`, those the phone's group rules leave where they are for now.
+/// The others are on the phone as they should be already; the JSON lists
+/// them all.
+pub(crate) fn write_album_artists(
+    out: &mut impl Write,
+    artists: &additive::ArtistsPlan,
+    sent: &std::collections::BTreeSet<&str>,
+    waiting: &std::collections::BTreeSet<&str>,
+) -> std::io::Result<()> {
+    use crate::engine::planning::artists::Rule;
+    for line in &artists.albums {
+        let any = |paths: &[String], set: &std::collections::BTreeSet<&str>| {
+            paths.iter().any(|path| set.contains(path.as_str()))
+        };
+        let sent_any = any(&line.paths, sent);
+        let waiting_any = any(&line.moved_paths, waiting);
+        if !sent_any && !waiting_any {
+            continue;
+        }
+        let moved_now = any(&line.moved_paths, sent);
+        let songs = match line.tracks {
+            1 => "1 song".to_owned(),
+            n => format!("{n} songs"),
+        };
+        let why = match line.rule {
+            Rule::Common if line.tracks == 1 => "its artist",
+            Rule::Common => "the artist they all list",
+            Rule::PhoneAlbum => "as the album on the phone",
+            Rule::FirstListed => "the first artist listed (the songs share none)",
+            Rule::Tag => "from the album-artist tag",
+        };
+        let later = if waiting_any && !moved_now {
+            " The phone keeps them where they are for now; see SKIP below."
+        } else {
+            ""
+        };
+        writeln!(
+            out,
+            "ALBUM ARTIST {:?}: {songs} under {:?}, {why}.{later}",
+            line.album, line.album_artist
         )?;
     }
     Ok(())

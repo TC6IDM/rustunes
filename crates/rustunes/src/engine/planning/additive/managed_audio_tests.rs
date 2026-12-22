@@ -1186,9 +1186,13 @@ where
     }
     // Planned again from the same state, the saved plan is the same, and
     // ready: its one row is left out.
-    let loaded =
-        crate::engine::planning::saved_plan::load_read_only(&plan_path, &snapshot, &f.journal_path)
-            .unwrap();
+    let loaded = crate::engine::planning::saved_plan::load_read_only(
+        &plan_path,
+        &snapshot,
+        &f.journal_path,
+        &Default::default(),
+    )
+    .unwrap();
     assert!(!loaded.plan.has_conflicts());
     let mut tampered = plan.clone();
     tampered["sources"]
@@ -1206,6 +1210,7 @@ where
         &runs[0].join("tampered-plan.json"),
         &snapshot,
         &f.journal_path,
+        &Default::default(),
     )
     .err()
     .unwrap();

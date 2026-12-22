@@ -1867,36 +1867,107 @@ fn schedule_within(
     most: usize,
     fresh: &mut dyn FnMut() -> u64,
 ) -> Result<Vec<Vec<u64>>> {
+    let SessionRun::Finished(sessions, waiting) =
+        sessions_within(before, requests, limit, most, fresh)?
+    else {
+        bail!("metadata updates need more than {limit} sessions");
+    };
+    ensure!(
+        waiting.is_empty(),
+        "{} metadata update(s) cannot be sent{}:\n{}",
+        waiting.len(),
+        if sessions.is_empty() {
+            String::new()
+        } else {
+            format!(" after {} session(s)", sessions.len())
+        },
+        waiting
+            .iter()
+            .map(|(track, reason)| format!("  {track:016x}: {reason}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+    Ok(sessions)
+}
+
+/// Sessions in order, each the tracks it updates.
+pub(crate) type Sessions = Vec<Vec<u64>>;
+/// Requests no session carries, each its track and why.
+pub(crate) type Waiting = Vec<(u64, String)>;
+
+/// How one scheduling pass up to a session limit ended.
+enum SessionRun {
+    /// Every remaining request is scheduled or stuck in `waiting`.
+    Finished(Sessions, Waiting),
+    /// More than the session limit would be needed; scheduling stopped early.
+    LimitReached,
+}
+
+/// What [`schedule_excluding`] found within its session limit.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ScheduleOutcome {
+    /// The sessions that finish the remaining requests, and the requests
+    /// taken out whole with their reasons.
+    Scheduled {
+        sessions: Sessions,
+        excluded: Waiting,
+    },
+    /// More than `limit` sessions would be needed; scheduling stopped early.
+    LimitReached,
+}
+
+/// The sessions that carry `requests` as far as they go, and the requests
+/// still waiting when no session can carry more, each with its reason.
+fn sessions_within(
+    before: &Tables,
+    requests: &[EditRequest],
+    limit: usize,
+    most: usize,
+    fresh: &mut dyn FnMut() -> u64,
+) -> Result<SessionRun> {
     let mut cat = Catalogue::read(before)?;
     let mut sessions = Vec::new();
     loop {
         let (kept, waiting) = pack_within(&cat, requests, most, fresh);
         if kept.is_empty() {
-            ensure!(
-                waiting.is_empty(),
-                "{} metadata update(s) cannot be sent{}:\n{}",
-                waiting.len(),
-                if sessions.is_empty() {
-                    String::new()
-                } else {
-                    format!(" after {} session(s)", sessions.len())
-                },
-                waiting
-                    .iter()
-                    .map(|(track, reason)| format!("  {track:016x}: {reason}"))
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            );
-            return Ok(sessions);
+            return Ok(SessionRun::Finished(sessions, waiting));
         }
-        ensure!(
-            sessions.len() < limit,
-            "metadata updates need more than {limit} sessions"
-        );
+        if sessions.len() >= limit {
+            return Ok(SessionRun::LimitReached);
+        }
         let updates = plan_on(&cat, &kept, fresh)?;
         let edits = conform_on(&cat, &updates)?;
         cat.simulate(&edits)?;
         sessions.push(updates.iter().map(|u| u.sync_id).collect());
+    }
+}
+
+/// [`schedule`] of the requests that can finish: a request the phone's
+/// group rules leave waiting is taken out whole, with its reason, and the rest
+/// are scheduled again without it, so that no track is sent only part of its
+/// update. Returns the sessions and the requests taken out, or
+/// [`ScheduleOutcome::LimitReached`] when more than `limit` sessions would be
+/// needed.
+pub(crate) fn schedule_excluding(
+    before: &Tables,
+    requests: &[EditRequest],
+    limit: usize,
+    fresh: &mut dyn FnMut() -> u64,
+) -> Result<ScheduleOutcome> {
+    let mut remaining = requests.to_vec();
+    let mut excluded = Vec::new();
+    loop {
+        let SessionRun::Finished(sessions, waiting) =
+            sessions_within(before, &remaining, limit, SESSION_UPDATES, fresh)?
+        else {
+            return Ok(ScheduleOutcome::LimitReached);
+        };
+        if waiting.is_empty() {
+            return Ok(ScheduleOutcome::Scheduled { sessions, excluded });
+        }
+        let out: BTreeSet<u64> = waiting.iter().map(|(track, _)| *track).collect();
+        remaining.retain(|r| !out.contains(&r.track));
+        excluded.extend(waiting);
     }
 }
 

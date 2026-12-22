@@ -100,6 +100,13 @@ pub(super) fn line(event: &Event<'_>) -> Result<Option<String>> {
         Event::SyncResuming(reason) => {
             format!("{reason}; planning again from a fresh capture for the rest.")
         }
+        Event::AlbumCoversFollowing => {
+            "Songs moved into other albums; sending covers to the albums that show none.".into()
+        }
+        Event::AlbumCoversWaiting(_) => {
+            "Some albums that songs moved into show no cover yet; the next `rustunes sync` sends their covers."
+                .into()
+        }
         Event::EarlierSettled { kind, id, state } => {
             let what = match *kind {
                 "attempt" => format!("Attempt {id}"),

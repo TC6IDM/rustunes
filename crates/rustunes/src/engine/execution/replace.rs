@@ -199,6 +199,7 @@ pub(crate) async fn run(
         (1..=MAX_BATCH).contains(&r.batch_size),
         "batch size must be 1..{MAX_BATCH}"
     );
+    engine.artist_settings()?;
     let source = std::fs::canonicalize(r.source).context("opening the source directory")?;
     let selected = crate::engine::planning::source_collection::select(&source, r.selection)?;
     if r.kind == Kind::Library {
@@ -410,12 +411,19 @@ pub(crate) async fn run(
         coordination: id.as_i64(),
         phase: "adding",
     })?;
-    let selection = match r.kind {
-        Kind::Library => r.selection.clone(),
-        Kind::Changed => SelectionOptions {
-            include: intent.sources.iter().cloned().collect(),
-            ..r.selection.clone()
-        },
+    let (selection, adding_engine) = {
+        let engine = engine.clone();
+        let source = source.clone();
+        let full_selection = r.selection.clone();
+        let replaced = intent.sources.clone();
+        let kind = r.kind;
+        tokio::task::spawn_blocking(move || {
+            engine.with_observer(|| {
+                adding_context(kind, &source, &full_selection, &replaced, &engine)
+            })
+        })
+        .await
+        .context("replacement crediting task failed")??
     };
     let result = Box::pin(sync::run_with(
         sync::Options {
@@ -436,7 +444,7 @@ pub(crate) async fn run(
             leftover_files: None,
         },
         Some(id),
-        engine,
+        &adding_engine,
     ))
     .await
     .with_context(|| {
@@ -468,7 +476,7 @@ pub(crate) async fn run(
     let finished = capture(engine, &run.join("final-snapshot"), r.seconds).await?;
     let plan = run.join("final-plan.json");
     let report = {
-        let engine = engine.clone();
+        let engine = adding_engine.clone();
         let (source, snapshot, journal, plan) = (
             source.clone(),
             run.join("final-snapshot"),
@@ -535,6 +543,48 @@ pub(crate) async fn run(
     })
 }
 
+/// Selection and engine for the adding sync of a replacement.
+///
+/// For `Kind::Changed`, the adding sync is narrowed to `replaced_sources` so it
+/// adds only the replaced tracks, while their credits come from the full
+/// library selection `full_selection` (with no phone-album override) so each
+/// replaced track keeps its album's shared album artist even when its
+/// album-mates are not uniquely matched on the phone.
+pub(crate) fn adding_context(
+    kind: Kind,
+    source: &Path,
+    full_selection: &SelectionOptions,
+    replaced_sources: &[String],
+    engine: &Engine,
+) -> Result<(SelectionOptions, Engine)> {
+    match kind {
+        Kind::Library => Ok((full_selection.clone(), engine.clone())),
+        Kind::Changed => {
+            let selected =
+                crate::engine::planning::source_collection::select(source, full_selection)?;
+            let mut last = std::time::Instant::now();
+            let mut sources = crate::engine::planning::source_collection::inspect_with_progress(
+                &selected,
+                |done, total| {
+                    engine.check()?;
+                    if done == 0 || done == total || last.elapsed().as_secs() >= 5 {
+                        engine.emit(Event::InspectingSources { done, total })?;
+                        last = std::time::Instant::now();
+                    }
+                    Ok(())
+                },
+            )?;
+            sources.assign_credits(&engine.artist_settings()?, None);
+            let adding_engine = engine.with_assigned_credits(sources.assigned_credits());
+            let selection = SelectionOptions {
+                include: replaced_sources.iter().cloned().collect(),
+                ..full_selection.clone()
+            };
+            Ok((selection, adding_engine))
+        }
+    }
+}
+
 /// Refuse a whole-library replacement while a selected source is one this
 /// tool can never add (with `convert_flac`, a FLAC it cannot convert); each
 /// is named so it can be excluded.
@@ -556,6 +606,7 @@ fn insertable(
         },
     )?;
     sources.convert_flac = convert_flac;
+    sources.assign_credits(&engine.artist_settings()?, None);
     let refused = crate::engine::planning::additive::uninsertable_sources(&sources);
     ensure!(
         refused.is_empty(),

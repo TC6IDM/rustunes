@@ -13,6 +13,7 @@ fn quiet(cancelled: bool) -> Engine {
         device: crate::engine::DeviceConfig::default(),
         deadline: None,
         cancelled: Arc::new(AtomicBool::new(cancelled)),
+        artists: crate::engine::default_artist_settings,
     })
 }
 

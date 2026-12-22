@@ -61,7 +61,25 @@ pub enum Outcome {
         removed: usize,
         additions: usize,
         updates: usize,
+        /// False when a send-stage conversion failed or follow-up album covers
+        /// wait for the next sync (`SyncResult::sent_all`).
+        sent_all: bool,
     },
+}
+
+impl Outcome {
+    /// Whether the command finished all its work (exit code 0); `false` for
+    /// cancellation or an incomplete send (exit code 3).
+    pub fn succeeded(self) -> bool {
+        !matches!(
+            self,
+            Self::Cancelled
+                | Self::Completed {
+                    sent_all: false,
+                    ..
+                }
+        )
+    }
 }
 
 pub(crate) async fn run(
@@ -77,6 +95,12 @@ pub(crate) async fn run(
     if !r.check_only {
         ensure!(!r.trace.try_exists()?, "apply trace directory must be new");
     }
+    // A plan made under other artist settings would send other artists:
+    // refused before the phone is reached.
+    crate::engine::planning::saved_plan::ensure_planned_artists(
+        r.plan,
+        &engine.artist_settings()?,
+    )?;
     if !change::is_change_plan(r.plan)? {
         return Box::pin(additive(r, engine)).await;
     }
@@ -125,7 +149,7 @@ pub(crate) async fn run(
         return Ok(Outcome::Cancelled);
     }
     let pinned = &loaded.pinned;
-    let removed = match loaded.action {
+    let (removed, sent_all) = match loaded.action {
         Action::ReplaceChanged | Action::ReplaceLibrary => {
             let outcome = replace::run(
                 replace::Request {
@@ -150,8 +174,8 @@ pub(crate) async fn run(
             )
             .await?;
             match outcome {
-                replace::Outcome::Completed { removed, .. } => removed,
-                replace::Outcome::Nothing | replace::Outcome::Preview => 0,
+                replace::Outcome::Completed { removed, .. } => (removed, true),
+                replace::Outcome::Nothing | replace::Outcome::Preview => (0, true),
                 replace::Outcome::Cancelled => return Ok(Outcome::Cancelled),
             }
         }
@@ -220,7 +244,7 @@ pub(crate) async fn run(
                 "the sync is blocked ({}); {removed} track(s) were removed",
                 synced.plan.display()
             );
-            removed
+            (removed, synced.sent_all())
         }
     };
     let outcome = if r.dry_run {
@@ -235,6 +259,7 @@ pub(crate) async fn run(
             removed,
             additions,
             updates,
+            sent_all,
         }
     };
     private_write(
@@ -242,7 +267,7 @@ pub(crate) async fn run(
         &serde_json::to_vec_pretty(&json!({
             "schema":"rustunes.change-apply-outcome","dry_run":r.dry_run,
             "removed":removed,"planned_removals":removals,"planned_additions":additions,
-            "planned_updates":updates,
+            "planned_updates":updates,"sent_all":sent_all,
         }))?,
     )?;
     Ok(outcome)
@@ -271,7 +296,12 @@ async fn additive(r: Request<'_>, engine: &Engine) -> Result<Outcome> {
         );
         tokio::task::spawn_blocking(move || {
             engine.with_observer(|| -> Result<Additive> {
-                let validated = saved_plan::load_read_only(&plan, &snapshot, &journal)?;
+                let validated = saved_plan::load_read_only(
+                    &plan,
+                    &snapshot,
+                    &journal,
+                    &engine.artist_settings()?,
+                )?;
                 let plan = &validated.plan;
                 Ok(Additive {
                     source: PathBuf::from(&plan.source_root),
@@ -337,6 +367,7 @@ async fn additive(r: Request<'_>, engine: &Engine) -> Result<Outcome> {
         "the sync is blocked ({}); nothing was sent",
         synced.plan.display()
     );
+    let sent_all = synced.sent_all();
     let outcome = if r.dry_run {
         Outcome::Preflight {
             removals: 0,
@@ -349,6 +380,7 @@ async fn additive(r: Request<'_>, engine: &Engine) -> Result<Outcome> {
             removed: 0,
             additions,
             updates,
+            sent_all,
         }
     };
     private_write(
@@ -356,8 +388,53 @@ async fn additive(r: Request<'_>, engine: &Engine) -> Result<Outcome> {
         &serde_json::to_vec_pretty(&json!({
             "schema":"rustunes.change-apply-outcome","dry_run":r.dry_run,
             "removed":0,"planned_removals":0,"planned_additions":additions,
-            "planned_updates":updates,
+            "planned_updates":updates,"sent_all":sent_all,
         }))?,
     )?;
     Ok(outcome)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Outcome;
+
+    #[test]
+    fn apply_outcome_exits_incomplete_when_not_everything_was_sent() {
+        assert!(
+            Outcome::Checked {
+                removals: 0,
+                additions: 1,
+                updates: 0,
+            }
+            .succeeded()
+        );
+        assert!(
+            Outcome::Preflight {
+                removals: 0,
+                additions: 1,
+                updates: 0,
+                sync_checked: true,
+            }
+            .succeeded()
+        );
+        assert!(!Outcome::Cancelled.succeeded());
+        assert!(
+            Outcome::Completed {
+                removed: 0,
+                additions: 1,
+                updates: 1,
+                sent_all: true,
+            }
+            .succeeded()
+        );
+        assert!(
+            !Outcome::Completed {
+                removed: 0,
+                additions: 1,
+                updates: 1,
+                sent_all: false,
+            }
+            .succeeded()
+        );
+    }
 }

@@ -1160,3 +1160,99 @@ fn a_session_carries_at_most_its_share_of_updates() {
     );
     assert_eq!(SESSION_UPDATES, 499);
 }
+
+#[test]
+fn updates_no_session_can_finish_are_left_out_whole_and_the_rest_go() {
+    let b = before();
+    let requests = [
+        EditRequest {
+            title: Some("New 1001".into()),
+            ..request(1001)
+        },
+        // Track 4 is a plain member of artist 13 and album artist 21, and
+        // nothing here moves their representative, track 3: its new album
+        // artist never goes, and neither does its new title.
+        EditRequest {
+            title: Some("New 1004".into()),
+            album_artist: Some("Fresh Artist".into()),
+            ..request(1004)
+        },
+    ];
+    let error = format!(
+        "{:#}",
+        schedule(&b, &requests, 8, &mut counter()).unwrap_err()
+    );
+    assert!(error.contains("00000000000003ec"), "{error}");
+    let ScheduleOutcome::Scheduled { sessions, excluded } =
+        schedule_excluding(&b, &requests, 8, &mut counter()).unwrap()
+    else {
+        panic!("expected schedule within limit");
+    };
+    assert_eq!(sessions, [vec![1001]]);
+    assert_eq!(
+        excluded.iter().map(|(track, _)| *track).collect::<Vec<_>>(),
+        [1004]
+    );
+    assert!(
+        excluded[0].1.contains("representative"),
+        "{}",
+        excluded[0].1
+    );
+    // With track 3 moving to the same album artist first, track 4 then
+    // represents album artist 21 and follows in the next session, although
+    // track 3 still represents their artist: its artist text stays.
+    let mut both = requests.to_vec();
+    both.push(EditRequest {
+        album_artist: Some("Fresh Artist".into()),
+        ..request(1003)
+    });
+    let ScheduleOutcome::Scheduled { sessions, excluded } =
+        schedule_excluding(&b, &both, 8, &mut counter()).unwrap()
+    else {
+        panic!("expected schedule within limit");
+    };
+    assert!(excluded.is_empty(), "{excluded:?}");
+    assert_eq!(sessions.len(), 2, "{sessions:?}");
+    assert!(sessions[0].contains(&1003) && sessions[1].contains(&1004));
+    // A new artist text too needs the artist's representative: it waits.
+    let mut renamed = both.clone();
+    renamed[1].artist = Some("Other Artist".into());
+    let ScheduleOutcome::Scheduled { sessions, excluded } =
+        schedule_excluding(&b, &renamed, 8, &mut counter()).unwrap()
+    else {
+        panic!("expected schedule within limit");
+    };
+    assert_eq!(
+        excluded.iter().map(|(track, _)| *track).collect::<Vec<_>>(),
+        [1004]
+    );
+    let mut sent = sessions.concat();
+    sent.sort_unstable();
+    assert_eq!(sent, [1001, 1003]);
+}
+
+#[test]
+fn schedule_excluding_stops_without_error_at_the_session_limit() {
+    let b = before();
+    // Track 1003 moves album artist 21 first; track 1004 follows in a second
+    // session. A limit of 1 session refuses `schedule`, while
+    // `schedule_excluding` returns without error so planning finishes and
+    // `sync` blocks with the session-limit refusal.
+    let both = [
+        EditRequest {
+            album_artist: Some("Fresh Artist".into()),
+            ..request(1003)
+        },
+        EditRequest {
+            album_artist: Some("Fresh Artist".into()),
+            ..request(1004)
+        },
+    ];
+    let error = format!("{:#}", schedule(&b, &both, 1, &mut counter()).unwrap_err());
+    assert!(
+        error.contains("metadata updates need more than 1 sessions"),
+        "{error}"
+    );
+    let outcome = schedule_excluding(&b, &both, 1, &mut counter()).unwrap();
+    assert_eq!(outcome, ScheduleOutcome::LimitReached);
+}

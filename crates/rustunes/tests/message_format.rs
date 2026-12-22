@@ -955,3 +955,199 @@ fn profile_skipped_m4a_is_excluded_from_lookups_and_stays_untouched_on_push() {
         "profile-skipped .m4a must stay untouched on disk"
     );
 }
+
+#[test]
+fn sync_refuses_invalid_artist_settings_before_device_or_delete_work() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = scratch("sync-bad-artists");
+    let library = home.join("library");
+    let config_dir = home.join("config/rustunes");
+    std::fs::create_dir_all(&library).unwrap();
+    std::fs::create_dir_all(&config_dir).unwrap();
+    std::fs::set_permissions(&config_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let config = config_dir.join("config.json");
+    std::fs::write(
+        &config,
+        serde_json::to_vec(&serde_json::json!({
+            "library": library,
+            "artist_separator": "/",
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o600)).unwrap();
+    for args in [&["sync"][..], &["sync", "--replace-changed"]] {
+        let output = run(args, &home, "");
+        assert_eq!(output.status.code(), Some(1), "{args:?}");
+        let records = checked(&output);
+        // Must fail immediately after `start` without entering any device or
+        // deletion phase or creating a run directory.
+        assert_eq!(of(&records, "phase").len(), 0, "{args:?}: {records:#?}");
+        let message = records.last().unwrap()["error"]["message"]
+            .as_str()
+            .unwrap_or("");
+        assert!(
+            message.contains("rustunes config artist-separator"),
+            "{args:?}: {message}"
+        );
+        assert!(
+            !home.join("state/rustunes/runs").exists(),
+            "{args:?}: run directory must not be created"
+        );
+    }
+}
+
+#[test]
+fn plan_and_validate_refuse_invalid_artist_settings_before_snapshot_or_decode() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = scratch("plan-validate-bad-artists");
+    let library = home.join("library");
+    let config_dir = home.join("config/rustunes");
+    let missing_snapshot = home.join("no-such-snapshot");
+    let missing_file = home.join("no-such-track.m4a");
+    std::fs::create_dir_all(&library).unwrap();
+    std::fs::create_dir_all(&config_dir).unwrap();
+    std::fs::set_permissions(&config_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let config = config_dir.join("config.json");
+    std::fs::write(
+        &config,
+        serde_json::to_vec(&serde_json::json!({
+            "library": library,
+            "artist_separator": "/",
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let snap = missing_snapshot.to_str().unwrap();
+    let file = missing_file.to_str().unwrap();
+    for args in [
+        vec!["plan", "--snapshot", snap],
+        vec!["plan", "--add-only", "--snapshot", snap],
+        vec!["plan", "--add-remove", "--snapshot", snap],
+        vec!["plan", "--remove-missing", "--snapshot", snap],
+        vec!["plan", "--replace-changed", "--snapshot", snap],
+        vec!["plan", "--replace-library", "--snapshot", snap],
+        vec!["validate", "--decode", file],
+    ] {
+        let output = run(&args, &home, "");
+        assert_eq!(output.status.code(), Some(1), "{args:?}");
+        let records = checked(&output);
+        // Must fail immediately after `start` without emitting `read_snapshot`
+        // or `decode` phases.
+        assert_eq!(of(&records, "phase").len(), 0, "{args:?}: {records:#?}");
+        let message = records.last().unwrap()["error"]["message"]
+            .as_str()
+            .unwrap_or("");
+        assert!(
+            message.contains("rustunes config artist-separator"),
+            "{args:?}: {message}"
+        );
+    }
+}
+
+#[test]
+fn wifi_commands_refuse_invalid_artist_settings_before_wifi_discovery_or_source_reads() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = scratch("wifi-bad-artists");
+    let library = home.join("library");
+    let config_dir = home.join("config/rustunes");
+    std::fs::create_dir_all(&library).unwrap();
+    std::fs::create_dir_all(&config_dir).unwrap();
+    std::fs::set_permissions(&config_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let config = config_dir.join("config.json");
+    let missing_plan = home.join("plan.json");
+    let missing_snap = home.join("snapshot");
+    let missing_journal = home.join("journal");
+    let missing_trace = home.join("trace");
+    for (setting, expected) in [
+        (
+            serde_json::json!({"library": library, "album_artist": "future-mode"}),
+            "rustunes config album-artist",
+        ),
+        (
+            serde_json::json!({"library": library, "artist_separator": "/"}),
+            "rustunes config artist-separator",
+        ),
+    ] {
+        std::fs::write(&config, serde_json::to_vec(&setting).unwrap()).unwrap();
+        std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o600)).unwrap();
+        for args in [
+            vec!["--wifi", "--wifi-address", "127.0.0.1", "sync"],
+            vec![
+                "--wifi",
+                "--wifi-address",
+                "127.0.0.1",
+                "push",
+                library.to_str().unwrap(),
+            ],
+            vec![
+                "--wifi",
+                "--wifi-address",
+                "127.0.0.1",
+                "prune",
+                library.to_str().unwrap(),
+            ],
+            vec![
+                "--wifi",
+                "--wifi-address",
+                "127.0.0.1",
+                "apply",
+                missing_plan.to_str().unwrap(),
+                "--snapshot",
+                missing_snap.to_str().unwrap(),
+                "--journal",
+                missing_journal.to_str().unwrap(),
+                "--trace-dir",
+                missing_trace.to_str().unwrap(),
+            ],
+        ] {
+            let output = run(&args, &home, "");
+            assert_eq!(output.status.code(), Some(1), "{args:?}");
+            let records = checked(&output);
+            assert_eq!(of(&records, "phase").len(), 0, "{args:?}: {records:#?}");
+            let message = records.last().unwrap()["error"]["message"]
+                .as_str()
+                .unwrap_or("");
+            assert!(message.contains(expected), "{args:?}: {message}");
+        }
+        // Unrelated commands and `config` commands still run.
+        let stats = checked(&run(&["cache", "stats"], &home, ""));
+        assert_eq!(report(&stats, "cache_statistics")["entries"], 0);
+    }
+    // Setting a valid value via `config` still works while invalid.
+    let fixed = checked(&run(&["config", "artist-separator", "; "], &home, ""));
+    assert_eq!(report(&fixed, "config")["artist_separator"], "; ");
+}
+
+#[test]
+fn plan_reuses_upfront_artist_settings_once_per_run() {
+    let home = scratch("plan-artist-settings-once");
+    let snapshot = home.join("snapshot");
+    empty_snapshot(&snapshot);
+    let music = home.join("music");
+    std::fs::create_dir(&music).unwrap();
+    std::fs::copy(fixtures().join("tone-alac.m4a"), music.join("song.m4a")).unwrap();
+    let snap = snapshot.to_str().unwrap();
+    let dir = music.to_str().unwrap();
+    for args in [
+        vec!["plan", dir, "--snapshot", snap],
+        vec!["plan", dir, "--replace-library", "--snapshot", snap],
+    ] {
+        let output = run(&args, &home, "");
+        assert!(
+            output.status.success(),
+            "{args:?}: stdout={} stderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let records = checked(&output);
+        let log_path = records[0]["log"].as_str().unwrap();
+        let log = std::fs::read_to_string(log_path).unwrap();
+        assert_eq!(
+            log.matches("artist settings").count(),
+            1,
+            "{args:?} logged artist settings more than once:\n{log}"
+        );
+    }
+}

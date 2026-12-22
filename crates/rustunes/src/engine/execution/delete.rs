@@ -260,12 +260,7 @@ async fn remove(
         ensure!(!path.try_exists()?, "plan output already exists");
     }
     let sources = if let Mode::Prune { source, recursive } = &mode {
-        let options = SelectionOptions {
-            recursive: *recursive,
-            ..Default::default()
-        };
-        let selection = source_collection::select(source, &options)?;
-        Some(inspect(&selection, engine)?)
+        Some(inspect_prune(source, *recursive, engine)?)
     } else {
         None
     };
@@ -888,6 +883,24 @@ async fn finish_clear(
     Ok(batch)
 }
 
+/// Read and credit every selected source for `prune`, validating artist
+/// settings before reading files or contacting the phone.
+fn inspect_prune(
+    source: &Path,
+    recursive: bool,
+    engine: &crate::engine::Engine,
+) -> Result<SourceCollection> {
+    let artists = engine.artist_settings()?;
+    let options = SelectionOptions {
+        recursive,
+        ..Default::default()
+    };
+    let selection = source_collection::select(source, &options)?;
+    let mut inspected = inspect(&selection, engine)?;
+    inspected.assign_credits(&artists, None);
+    Ok(inspected)
+}
+
 /// Read every selected source, reporting progress.
 fn inspect(selection: &Selection, engine: &crate::engine::Engine) -> Result<SourceCollection> {
     source_collection::inspect_with_progress(selection, |done, total| {
@@ -1093,6 +1106,7 @@ mod tests {
             device: crate::engine::DeviceConfig::default(),
             deadline: None,
             cancelled: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            artists: crate::engine::default_artist_settings,
         });
         let root =
             std::env::temp_dir().join(format!("cancelled-removal-seam-{}", std::process::id()));
@@ -1232,6 +1246,60 @@ mod tests {
                 .mode()
                 & 0o777,
             0o600
+        );
+    }
+
+    #[test]
+    fn prune_inspection_assigns_normalized_credits_and_validates_artist_settings() {
+        use crate::engine::{Config, DeviceConfig, Engine};
+        use std::sync::{Arc, atomic::AtomicBool};
+
+        let fixture = SourceFixture::new();
+        let bad_engine = Engine::quiet(Config {
+            device: DeviceConfig::default(),
+            deadline: None,
+            cancelled: Arc::new(AtomicBool::new(false)),
+            artists: || anyhow::bail!("invalid artist_separator"),
+        });
+        assert!(
+            inspect_prune(&fixture.0, false, &bad_engine)
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("invalid artist_separator")
+        );
+
+        let good_engine = Engine::quiet(Config {
+            device: DeviceConfig::default(),
+            deadline: None,
+            cancelled: Arc::new(AtomicBool::new(false)),
+            artists: || Ok(Default::default()),
+        });
+        // Add a FLAC tagged with "Zq Main & Zq Guest" -> normalized credit "Zq Main; Zq Guest".
+        let flac = crate::test_fixtures::retagged_flac(
+            include_bytes!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../tests/fixtures/tone-flac.flac"
+            )),
+            &[
+                ("TITLE", "Zq Song"),
+                ("ARTIST", "Zq Main & Zq Guest"),
+                ("ALBUM", "Zq Album"),
+            ],
+        );
+        std::fs::write(fixture.0.join("guest.flac"), flac).unwrap();
+
+        let sources = inspect_prune(&fixture.0, false, &good_engine).unwrap();
+        assert_eq!(sources.tracks.len(), 1);
+        assert!(sources.tracks[0].metadata.credits().is_some());
+        assert_eq!(sources.mp3_tracks.len(), 1);
+        assert_eq!(
+            sources.mp3_tracks[0]
+                .source
+                .credits
+                .as_ref()
+                .map(|c| c.artist.as_str()),
+            Some("Zq Main; Zq Guest")
         );
     }
 }

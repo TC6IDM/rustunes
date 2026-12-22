@@ -121,6 +121,7 @@ async fn caller_cancellation_and_deadline_refuse_before_state_or_device_work() {
             .unwrap(),
             deadline: None,
             cancelled: Arc::clone(&cancelled),
+            artists: || Ok(Default::default()),
         },
         move |event| {
             if matches!(event, Event::Device(_)) {
@@ -221,6 +222,7 @@ async fn caller_cancellation_and_deadline_refuse_before_state_or_device_work() {
         device: DeviceConfig::default(),
         deadline: Some(tokio::time::Instant::now() - Duration::from_secs(1)),
         cancelled,
+        artists: || Ok(Default::default()),
     });
     let error = expired
         .sync(SyncRequest {
@@ -367,6 +369,7 @@ fn frontend_observer_error_stops_planning_before_opening_saved_inputs() {
             device: DeviceConfig::default(),
             deadline: None,
             cancelled: Arc::new(AtomicBool::new(false)),
+            artists: || Ok(Default::default()),
         },
         |event| {
             if matches!(event, Event::ReadingSavedSnapshot) {

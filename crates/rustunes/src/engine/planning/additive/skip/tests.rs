@@ -187,6 +187,7 @@ fn every_refusal_about_one_file_is_left_out_and_every_other_holds_the_run() {
                 code,
                 reason,
                 message,
+                ..
             } => {
                 assert!(LEFT_OUT.contains(code), "{code}");
                 assert_eq!(message, "the planner's own words");
