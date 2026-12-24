@@ -355,6 +355,49 @@ const IOS_27_ITEM_STORE_COLUMN: &str = ", expected_release_date INTEGER NOT NULL
 /// another reason to be in the library; a synced track has no saga ID.
 const IOS_27_IN_MY_LIBRARY: &str = "( CASE WHEN new.home_sharing_id != 0 THEN 1 ELSE ( CASE WHEN new.store_saga_id != 0 THEN new.cloud_in_my_library ELSE ( CASE WHEN new.purchase_history_id != 0 THEN 1 ELSE ( CASE WHEN new.sync_id != 0 THEN new.sync_in_my_library ELSE ( CASE WHEN new.is_ota_purchased THEN 1 ELSE 0 END) END) END) END) END)";
 const IOS_26_IN_MY_LIBRARY: &str = "( CASE WHEN new.home_sharing_id OR (new.store_saga_id AND new.cloud_in_my_library) OR new.purchase_history_id OR (new.sync_id AND new.sync_in_my_library) OR new.is_ota_purchased THEN 1 ELSE 0 END)";
+/// `schema` (iOS 27.2's, either migrated or built new) as iOS 27.3.1 holds it
+/// at user_version 2420000 (docs/09, section 8.5): `album.is_followed` is
+/// replaced by `album.has_all_tracks` (with `AlbumIsFollowed` replaced by
+/// `AlbumHasAllTracks` and `"album"` quoted), and `item_store` gains
+/// `visual_traits INTEGER NOT NULL DEFAULT 0`.
+fn ios_27_3(schema: Vec<Vec<Value>>) -> Vec<Vec<Value>> {
+    const OLD_ALBUM_TAIL: &str = ", is_followed INTEGER NOT NULL DEFAULT 0)";
+    const NEW_ALBUM_TAIL: &str = ", has_all_tracks INTEGER NOT NULL DEFAULT 0)";
+    const OLD_STORE_TAIL: &str = ", expected_release_date INTEGER NOT NULL DEFAULT 0)";
+    const NEW_STORE_TAIL: &str = ", expected_release_date INTEGER NOT NULL DEFAULT 0, visual_traits INTEGER NOT NULL DEFAULT 0)";
+    let mut rows: Vec<Vec<Value>> = schema
+        .into_iter()
+        .map(|mut r| {
+            if r[0] == "index" && r[1] == "AlbumIsFollowed" {
+                return vec![
+                    "index".into(),
+                    "AlbumHasAllTracks".into(),
+                    "album".into(),
+                    "CREATE INDEX AlbumHasAllTracks ON album (has_all_tracks ASC)".into(),
+                ];
+            }
+            let Some(sql) = r[3].as_str() else {
+                return r;
+            };
+            let mut sql = sql.to_owned();
+            if r[0] == "table" && r[1] == "album" {
+                if sql.starts_with("CREATE TABLE album ") {
+                    sql = sql.replacen("CREATE TABLE album ", "CREATE TABLE \"album\" ", 1);
+                }
+                assert_eq!(sql.matches(OLD_ALBUM_TAIL).count(), 1);
+                sql = sql.replace(OLD_ALBUM_TAIL, NEW_ALBUM_TAIL);
+            }
+            if r[0] == "table" && r[1] == "item_store" {
+                assert_eq!(sql.matches(OLD_STORE_TAIL).count(), 1);
+                sql = sql.replace(OLD_STORE_TAIL, NEW_STORE_TAIL);
+            }
+            r[3] = sql.into();
+            r
+        })
+        .collect();
+    rows.sort_by(|a, b| (a[0].as_str(), a[1].as_str()).cmp(&(b[0].as_str(), b[1].as_str())));
+    rows
+}
 /// `schema` (iOS 27.0.1's, migrated) as iOS 26.6.2 and 26.7.3 hold it in a
 /// migrated database at user_version 2350000 (docs/09, section 8.4): `album`,
 /// unquoted, without the eight columns iOS 27 adds at its end and the
@@ -391,6 +434,8 @@ fn ios_26(schema: Vec<Vec<Value>>) -> Vec<Vec<Value>> {
 enum Shape {
     Migrated,
     BuiltNew,
+    Ios27_3Migrated,
+    Ios27_3BuiltNew,
     Ios26,
 }
 /// For a `NativeFixture` state: rows of item 9, which has no track, as a
@@ -432,13 +477,23 @@ impl NativeFixture {
     pub fn built_new() -> Self {
         Self::build(2_410_000, Some(INDEX_ONLY_UPDATE), Shape::BuiltNew)
     }
+    /// As `index_only_update`, in the schema of a migrated database updated
+    /// to iOS 27.3.1 (user_version 2420000; `ios_27_3`).
+    pub fn ios_27_3() -> Self {
+        Self::build(2_420_000, Some(INDEX_ONLY_UPDATE), Shape::Ios27_3Migrated)
+    }
+    /// As `built_new`, in the schema of a built-new database updated to iOS
+    /// 27.3.1 (user_version 2420000; `built_new` then `ios_27_3`).
+    pub fn ios_27_3_built_new() -> Self {
+        Self::build(2_420_000, Some(INDEX_ONLY_UPDATE), Shape::Ios27_3BuiltNew)
+    }
     /// As `new`, in the schema of a database migrated to iOS 26's
     /// user_version 2350000 (`ios_26`).
     pub fn ios_26() -> Self {
         Self::build(2_350_000, None, Shape::Ios26)
     }
     fn build(version: i64, index: Option<[&str; 4]>, shape: Shape) -> Self {
-        let new = shape == Shape::BuiltNew;
+        let new = matches!(shape, Shape::BuiltNew | Shape::Ios27_3BuiltNew);
         let dir = std::env::temp_dir().join(format!(
             "delete-sql-test-{}-{}",
             std::process::id(),
@@ -448,17 +503,19 @@ impl NativeFixture {
         let before = dir.join("before.sqlite");
         let c = Connection::open(&before).unwrap();
         let mut schema: Vec<Vec<Value>> = serde_json::from_str(NATIVE_SCHEMA).unwrap();
-        schema = match shape {
-            Shape::Migrated => schema,
-            Shape::BuiltNew => built_new(schema),
-            Shape::Ios26 => ios_26(schema),
-        };
         if let Some(row) = index {
             schema.push(row.map(Value::from).to_vec());
             schema.sort_by(|a, b| {
                 (a[0].as_str(), a[1].as_str()).cmp(&(b[0].as_str(), b[1].as_str()))
             });
         }
+        schema = match shape {
+            Shape::Migrated => schema,
+            Shape::BuiltNew => built_new(schema),
+            Shape::Ios27_3Migrated => ios_27_3(schema),
+            Shape::Ios27_3BuiltNew => ios_27_3(built_new(schema)),
+            Shape::Ios26 => ios_26(schema),
+        };
         for kind in ["table", "index", "view"] {
             for r in &schema {
                 if r[0] == kind

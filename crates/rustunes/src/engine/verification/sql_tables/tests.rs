@@ -16,6 +16,9 @@ impl Fixture {
     pub(crate) fn new() -> Self {
         Self(NativeFixture::new())
     }
+    pub(crate) fn with(fixture: NativeFixture) -> Self {
+        Self(fixture)
+    }
 }
 impl Drop for Fixture {
     fn drop(&mut self) {

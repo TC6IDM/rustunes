@@ -113,7 +113,7 @@ OpenSSL dependency.
 
 | | |
 | --- | --- |
-| Tested phone | iPhone 16 Pro Max (`iPhone17,2`), iOS 27.0.1, 27.2 and 27.2.1; a second one on iOS 26.7.3 that no computer had synced, prepared by `rustunes init` |
+| Tested phone | iPhone 16 Pro Max (`iPhone17,2`), iOS 27.0.1, 27.2, 27.2.1 and 27.3.1; a second one on iOS 26.7.3 that no computer had synced, prepared by `rustunes init` |
 | Tested computer | Linux x86_64 (Fedora 44) |
 | Tested library | 419 tracks, 8.6 GB, 418 covers, over USB and Wi-Fi |
 

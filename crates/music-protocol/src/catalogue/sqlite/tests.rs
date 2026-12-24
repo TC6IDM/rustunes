@@ -530,7 +530,16 @@ fn newer_version_with_the_read_tables_is_read_as_untested() {
         .unwrap();
     let catalog = fixture.read(false).unwrap();
     assert_eq!(catalog.user_version(), 2_420_000);
+    assert!(catalog.user_version_tested());
+    assert!(catalog.full_model_shape());
+    fixture
+        .connection
+        .execute_batch("PRAGMA user_version=2430000")
+        .unwrap();
+    let catalog = fixture.read(false).unwrap();
+    assert_eq!(catalog.user_version(), 2_430_000);
     assert!(!catalog.user_version_tested());
+    assert!(!catalog.full_model_shape());
     assert_eq!(catalog.tracks().len(), 1);
 }
 
@@ -1214,6 +1223,30 @@ fn ios_26_native_schema_reads_through_the_catalogue() {
     let built_new = NativeFixture::built_new();
     assert!(!read(&built_new).unwrap().full_model_shape());
     for fixture in [ios_26, migrated, built_new] {
+        fs::remove_dir_all(&fixture.dir).unwrap();
+    }
+}
+
+/// iOS 27.3.1's native schemas (user_version 2420000): migrated and built-new
+/// both read cleanly as tested versions.
+#[test]
+fn ios_27_3_native_schemas_read_through_the_catalogue() {
+    use crate::test_support::catalogue::NativeFixture;
+    let read = |fixture: &NativeFixture| read_snapshot(&fixture.before, None, &fixture.dir);
+    let migrated = NativeFixture::ios_27_3();
+    let wide = read(&migrated).unwrap();
+    assert_eq!(wide.user_version(), 2_420_000);
+    assert!(wide.user_version_tested());
+    assert!(!wide.item_state_built_new() && wide.full_model_shape());
+    let built_new = NativeFixture::ios_27_3_built_new();
+    let narrow = read(&built_new).unwrap();
+    assert_eq!(narrow.user_version(), 2_420_000);
+    assert!(narrow.user_version_tested());
+    assert!(narrow.item_state_built_new() && !narrow.full_model_shape());
+    assert_eq!(wide.tracks().len(), 4);
+    assert_eq!(wide.tracks(), narrow.tracks());
+    assert!(wide.albums() == narrow.albums() && wide.artists() == narrow.artists());
+    for fixture in [migrated, built_new] {
         fs::remove_dir_all(&fixture.dir).unwrap();
     }
 }

@@ -44,6 +44,17 @@ impl std::fmt::Display for PlaybackEffectMismatch {
 }
 impl std::error::Error for PlaybackEffectMismatch {}
 
+/// The retained `before` snapshot has a table layout `rows` does not model.
+/// Recovery falls back to the catalogue verifier instead of failing.
+#[derive(Debug)]
+pub(super) struct UnqualifiedLayout;
+impl std::fmt::Display for UnqualifiedLayout {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("unqualified ordinary ALAC SQL schema")
+    }
+}
+impl std::error::Error for UnqualifiedLayout {}
+
 const TARGET_TABLES: [&str; 10] = [
     "chapter",
     "item",
@@ -112,11 +123,12 @@ struct Observed {
 /// creates its album and artist (neither reusing a host-synced group nor
 /// claiming a phone-made `sync_id` 0 group), with no composer, compilation or
 /// rating, into a database of the shape `rows` models (`full_model_shape`: the
-/// migrated 64-column `item_state` and iOS 27's `album`; no insert into the
-/// built-new shape has been modelled, and iOS 26's `album` lacks columns
-/// `rows` builds), sending no Apple Music artist ID (the model's new album
-/// artist has none). Recovery proves any other by the catalogue verifier, as
-/// the insertion itself was checked.
+/// migrated 64-column `item_state` at a tested version at or above iOS 27's
+/// floor; no insert into the built-new shape or an untested future version has
+/// been modelled, and iOS 26's `album` lacks columns `rows` builds), sending no
+/// Apple Music artist ID (the model's new album artist has none). Recovery
+/// proves any other by the catalogue verifier, as the insertion itself was
+/// checked.
 pub(super) fn covers(p: &PreparedAttempt, source: &Metadata, before: &Catalog) -> Result<bool> {
     let scalar = source.projected()?;
     let artist = scalar.effective_artist();
@@ -249,6 +261,10 @@ pub(super) fn verify(
     );
     reader::directory(out)?;
     let a = reader::materialize_with_control(before, &out.join("before"), &mut budget)?;
+    if !a.layout_qualified()? {
+        reader::recheck(&a, &budget)?;
+        return Err(UnqualifiedLayout.into());
+    }
     let z = reader::materialize_with_control(after, &out.join("after"), &mut budget)?;
     let delta = serde_json::to_vec_pretty(&reader::delta(&a, &z, &budget)?)?;
     ensure!(delta.len() <= 256 << 20, "ordinary SQL delta exceeds bound");
@@ -327,11 +343,11 @@ fn allocation_facts(
     // The new rows (`rows`) model a migrated database's 64-column item_state;
     // no insert into a database built new has been observed, so its layout
     // (`layout_observed`) is refused here. `covers` sends an insertion into
-    // one to the catalogue verifier instead.
-    ensure!(
-        a.layout_qualified()?,
-        "unqualified ordinary ALAC SQL schema"
-    );
+    // one to the catalogue verifier instead, and recovery also falls back on
+    // `UnqualifiedLayout` if a tested version carries an unmodelled layout.
+    if !a.layout_qualified()? {
+        return Err(UnqualifiedLayout.into());
+    }
     let db = a.table("db_info")?;
     let d = unique(db, "db_pid", Cell::Integer(database))?;
     ensure!(
@@ -426,10 +442,9 @@ fn before_facts(
     a: &Snapshot,
     budget: &Budget,
 ) -> Result<BeforeFacts> {
-    ensure!(
-        a.layout_qualified()?,
-        "unqualified ordinary ALAC SQL schema"
-    );
+    if !a.layout_qualified()? {
+        return Err(UnqualifiedLayout.into());
+    }
     let AllocationFacts {
         slot,
         tombstone,

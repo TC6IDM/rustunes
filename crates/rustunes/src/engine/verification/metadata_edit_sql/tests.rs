@@ -241,7 +241,9 @@ pub(crate) struct World {
 }
 impl World {
     pub(crate) fn new() -> Self {
-        let fixture = Fixture::new();
+        Self::with(Fixture::new())
+    }
+    pub(crate) fn with(fixture: Fixture) -> Self {
         fs::set_permissions(&fixture.dir, fs::Permissions::from_mode(0o700)).unwrap();
         Connection::open(&fixture.before)
             .unwrap()
@@ -2263,4 +2265,65 @@ fn an_edit_session_may_fill_in_the_state_of_an_entry_the_phone_added() {
     let after = world.after(&phone.finish());
     let receipt = verify(&before, &after, &operation(&updates), ANCHOR_BEFORE).unwrap();
     assert_eq!(receipt.filled_phone_entries, [6]);
+}
+
+/// On iOS 27.3.1 (user_version 2420000), `album.has_all_tracks` replaces
+/// `album.is_followed` and `item_store` gains `visual_traits`; creating a new
+/// album verifies on both migrated and built-new shapes, while an unmodelled
+/// album column is still refused.
+#[test]
+fn album_move_to_a_new_album_verifies_on_ios_27_3_schemas() {
+    use music_protocol::test_support::catalogue::NativeFixture;
+    let updates = vec![update(
+        1002,
+        &[
+            ("album", text("Fresh")),
+            ("sort_album", text("Fresh")),
+            ("album_pid", num(ALBUM_ID)),
+        ],
+    )];
+    let new_album_sql = || {
+        let mut phone = Phone::new();
+        let (order, section) = phone.name("Fresh");
+        phone.sql(&format!(
+            "INSERT INTO album(album_pid,album,sort_album,album_artist_pid,representative_item_pid,grouping_key,album_year,sync_id,album_type,feed_url)
+                VALUES(90,'Fresh','Fresh',20,2,X'{}',2001,{ALBUM_ID},1,'');
+             UPDATE album SET representative_item_pid=1 WHERE album_pid=10;
+             UPDATE item SET album_pid=90,album_order={order},album_order_section={section} WHERE item_pid=2;
+             UPDATE item_search SET search_album={order} WHERE item_pid=2;",
+            gk_hex("Fresh")
+        ));
+        phone.revise_new(4, 90);
+        phone.revise(0, 2);
+        phone.finish()
+    };
+    for fixture in [
+        NativeFixture::ios_27_3(),
+        NativeFixture::ios_27_3_built_new(),
+    ] {
+        let world = World::with(Fixture::with(fixture));
+        let before = world.before();
+        let after = world.after(&new_album_sql());
+        let receipt = verify(&before, &after, &operation(&updates), ANCHOR_BEFORE).unwrap();
+        assert_eq!(receipt.updates[0].groups[0].outcome, "created");
+    }
+    let world = World::with(Fixture::with(NativeFixture::ios_27_3_built_new()));
+    for path in [&world.fixture.before, &world.fixture.after] {
+        Connection::open(path)
+            .unwrap()
+            .execute_batch(
+                "ALTER TABLE album ADD COLUMN unmodelled_flag INTEGER NOT NULL DEFAULT 0;",
+            )
+            .unwrap();
+    }
+    let before = world.before();
+    let after = world.after(&new_album_sql());
+    let error = format!(
+        "{:#}",
+        verify(&before, &after, &operation(&updates), ANCHOR_BEFORE).unwrap_err()
+    );
+    assert!(
+        error.contains("new album row has the unmodelled column unmodelled_flag"),
+        "{error}"
+    );
 }

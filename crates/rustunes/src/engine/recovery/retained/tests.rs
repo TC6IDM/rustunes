@@ -1255,6 +1255,57 @@ fn ordinary_full_sql_covers_only_an_insertion_creating_its_groups() {
 }
 
 #[test]
+fn ordinary_full_sql_excludes_untested_future_schemas() {
+    use music_protocol::{
+        catalogue::sqlite::{
+            read_snapshot,
+            tables::{Budget, Capture, materialize},
+        },
+        test_support::catalogue::NativeFixture,
+    };
+    let temp = Temp::new();
+    let prepared = temp.prepared();
+    let source = metadata::read(&temp.0.join("source.m4a")).unwrap();
+    for (sql, expect_layout_qualified) in [
+        (
+            "PRAGMA user_version=2430000;
+             ALTER TABLE album ADD COLUMN future_col INTEGER NOT NULL DEFAULT 0;",
+            false,
+        ),
+        (
+            "PRAGMA user_version=2430000;
+             CREATE INDEX FutureAlbumYear ON album (album_year ASC);",
+            true,
+        ),
+    ] {
+        let fixture = NativeFixture::ios_27_3();
+        rusqlite::Connection::open(&fixture.before)
+            .unwrap()
+            .execute_batch(sql)
+            .unwrap();
+        let catalog = read_snapshot(&fixture.before, None, &fixture.dir).unwrap();
+        let capture = Capture {
+            database: &fixture.before,
+            database_sha256: catalog.source_hashes().database,
+            wal: None,
+        };
+        let snap = materialize(capture, &fixture.dir.join("sql"), &mut Budget::new()).unwrap();
+        let qualified = snap.layout_qualified().unwrap();
+        let covers = ordinary_sql::covers(&prepared, &source, &catalog).unwrap();
+        fs::remove_dir_all(&fixture.dir).unwrap();
+        assert_eq!(qualified, expect_layout_qualified, "{sql}");
+        assert!(
+            !catalog.full_model_shape(),
+            "untested future version must not report full_model_shape: {sql}"
+        );
+        assert!(
+            !covers,
+            "ordinary_sql::covers must fall back on an untested future version: {sql}"
+        );
+    }
+}
+
+#[test]
 fn ordinary_full_sql_excludes_insertions_claiming_phone_made_groups() {
     let temp = Temp::new();
     let prepared = temp.prepared();

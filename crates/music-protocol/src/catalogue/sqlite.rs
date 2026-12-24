@@ -42,7 +42,7 @@ pub const USER_VERSION_FLOOR: i64 = 2_350_000;
 pub const MODELLED_USER_VERSION_FLOOR: i64 = 2_400_060;
 /// The user_versions this reader was qualified against on a phone. Any other
 /// version at or above the floor is read, and `Catalog` reports it untested.
-pub const TESTED_USER_VERSIONS: &[i64] = &[2_350_000, 2_400_060, 2_410_000];
+pub const TESTED_USER_VERSIONS: &[i64] = &[2_350_000, 2_400_060, 2_410_000, 2_420_000];
 static SCRATCH_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 mod companion_rows;
 mod library_state;
@@ -109,11 +109,14 @@ impl Catalog {
         self.item_state_built_new
     }
     /// Whether the database has the shape the full-table models of new rows
-    /// were written against: a migrated `item_state` at or above
-    /// `MODELLED_USER_VERSION_FLOOR`. Not a library built new, nor iOS
-    /// 26's narrower `album`; the catalogue verifier checks those.
+    /// were written against: a migrated `item_state` at a tested version at or
+    /// above `MODELLED_USER_VERSION_FLOOR`. Not a library built new, nor iOS
+    /// 26's narrower `album`, nor an untested future version whose table layout
+    /// may have changed; the catalogue verifier checks those.
     pub fn full_model_shape(&self) -> bool {
-        !self.item_state_built_new && self.user_version >= MODELLED_USER_VERSION_FLOOR
+        !self.item_state_built_new
+            && self.user_version >= MODELLED_USER_VERSION_FLOOR
+            && self.user_version_tested()
     }
     /// The phone's own registry of audio folders (`iTunes_Control/Music/Fnn`
     /// rows of `base_location`). It keeps them when no track uses them.

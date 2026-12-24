@@ -958,6 +958,8 @@ fn full_table_comparisons_read_a_database_built_new_or_on_ios_26() {
     for fixture in [
         NativeFixture::built_new(),
         NativeFixture::index_only_update(),
+        NativeFixture::ios_27_3(),
+        NativeFixture::ios_27_3_built_new(),
         NativeFixture::ios_26(),
     ] {
         let before = fixture.before.as_path();

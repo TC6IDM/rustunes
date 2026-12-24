@@ -276,3 +276,142 @@ fn a_new_track_at_the_slot_replaces_the_rows_whose_track_is_gone_there() {
     absorb_stray_rows(&mut expected, &z.tables, Window::SameRun.stray_rows(true)).unwrap();
     assert_ne!(expected["item_extra"], z.tables["item_extra"]);
 }
+
+#[test]
+fn ios_27_3_migrated_layout_qualifies_for_ordinary_sql_and_built_new_does_not() {
+    use music_protocol::test_support::catalogue::NativeFixture;
+    let open = |native: NativeFixture| {
+        let fixture = Fixture::with(native);
+        fs::set_permissions(&fixture.dir, fs::Permissions::from_mode(0o700)).unwrap();
+        Connection::open(&fixture.before)
+            .unwrap()
+            .execute_batch(LIBRARY)
+            .unwrap();
+        let snap = snapshot(&fixture, &fixture.before, "a");
+        (fixture, snap)
+    };
+    let (_m, migrated) = open(NativeFixture::ios_27_3());
+    assert_eq!(
+        allocation_facts(&migrated, -2, -3, 10, &Budget::new())
+            .unwrap()
+            .slot,
+        5
+    );
+    let (_b, built_new) = open(NativeFixture::ios_27_3_built_new());
+    let error = allocation_facts(&built_new, -2, -3, 10, &Budget::new())
+        .err()
+        .unwrap();
+    assert!(error.is::<UnqualifiedLayout>(), "{error:#}");
+    assert!(
+        error
+            .to_string()
+            .contains("unqualified ordinary ALAC SQL schema"),
+        "{error:#}"
+    );
+    // A tested version whose table layout gained an unmodelled column also
+    // returns UnqualifiedLayout so recovery falls back instead of failing.
+    let mutated = NativeFixture::ios_27_3();
+    Connection::open(&mutated.before)
+        .unwrap()
+        .execute_batch("ALTER TABLE album ADD COLUMN future_col INTEGER NOT NULL DEFAULT 0;")
+        .unwrap();
+    let (_u, unqualified) = open(mutated);
+    let error = allocation_facts(&unqualified, -2, -3, 10, &Budget::new())
+        .err()
+        .unwrap();
+    assert!(error.is::<UnqualifiedLayout>(), "{error:#}");
+    assert!(
+        error
+            .to_string()
+            .contains("unqualified ordinary ALAC SQL schema"),
+        "{error:#}"
+    );
+}
+
+#[test]
+fn verify_returns_unqualified_layout_for_a_tested_version_with_an_unmodelled_column() {
+    use crate::engine::state::journal::Content;
+    use music_protocol::{
+        catalogue::sqlite::read_snapshot, media::fingerprint,
+        test_support::catalogue::NativeFixture,
+    };
+    use std::sync::{Arc, atomic::AtomicBool};
+    use tokio::time::Instant;
+
+    let native = NativeFixture::ios_27_3();
+    let fixture = Fixture::with(native);
+    fs::set_permissions(&fixture.dir, fs::Permissions::from_mode(0o700)).unwrap();
+    Connection::open(&fixture.before)
+        .unwrap()
+        .execute_batch(&format!(
+            "{LIBRARY} ALTER TABLE album ADD COLUMN future_col INTEGER NOT NULL DEFAULT 0;"
+        ))
+        .unwrap();
+    fs::copy(&fixture.before, &fixture.after).unwrap();
+    let catalog = read_snapshot(&fixture.before, None, &fixture.dir).unwrap();
+    let source_path = fixture.dir.join("source.m4a");
+    fs::write(
+        &source_path,
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../tests/fixtures/silence-alac.m4a"
+        )),
+    )
+    .unwrap();
+    let source = crate::engine::planning::source_collection::read_alac(&source_path, None).unwrap();
+    let mut planner = Planner::new(&catalog, &BTreeSet::new());
+    let planned = planner
+        .plan(
+            &source,
+            CandidateIds {
+                track: 7_000_000_001,
+                album: Some(7_000_000_002),
+                artist: Some(7_000_000_003),
+            },
+        )
+        .unwrap();
+    let operation =
+        insert::prepare_live_linked(&source, &planned, &catalog, SystemTime::UNIX_EPOCH, None)
+            .unwrap();
+    let prepared = PreparedAttempt {
+        kind: AttemptKind::Insert,
+        content: Content {
+            source: fingerprint::read(&source_path).unwrap().into(),
+            track_pid: 7_000_000_001,
+            path: "iTunes_Control/Music/F00/NEWW.m4a".into(),
+            artwork: None,
+            collection: None,
+        },
+        new_album_pid: Some(7_000_000_002),
+        new_artist_pid: Some(7_000_000_003),
+        current_media_anchor: 10,
+        operation,
+        input_receipt_sha256: [7; 32],
+    };
+    assert!(catalog.full_model_shape());
+    assert!(covers(&prepared, &source, &catalog).unwrap());
+    let out = fixture.dir.join("verify");
+    let before = Capture {
+        database: &fixture.before,
+        database_sha256: catalog.source_hashes().database,
+        wal: None,
+    };
+    let control = Control {
+        deadline: Instant::now() + std::time::Duration::from_secs(30),
+        cancelled: Arc::new(AtomicBool::new(false)),
+    };
+    let error = verify(
+        &prepared,
+        &source,
+        &catalog,
+        before,
+        before,
+        &out,
+        Window::LaterRun,
+        &control,
+        &BTreeMap::new(),
+    )
+    .unwrap_err();
+    assert!(error.is::<UnqualifiedLayout>(), "{error:#}");
+    assert!(!out.join("after").exists());
+}

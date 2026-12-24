@@ -823,6 +823,7 @@ fn a_library_built_new_or_on_ios_26_plans_into_all_of_apples_folders() {
     let other = different(fingerprint::read(&fixture()).unwrap());
     let built_new = "ALTER TABLE item_state DROP COLUMN is_supported_type;";
     let ios_26 = "PRAGMA user_version=2350000;";
+    let untested_future = "PRAGMA user_version=2430000;";
     let plan = |sql: &str, folder: &str| {
         let catalog = music_protocol::test_support::catalogue::modified_collection_catalog(1, sql);
         assert_eq!(catalog.item_state_built_new(), sql == built_new);
@@ -850,6 +851,8 @@ fn a_library_built_new_or_on_ios_26_plans_into_all_of_apples_folders() {
     assert!(refused(&plan(built_new, "F50")));
     assert!(matches!(plan(ios_26, "F07"), Decision::Add { .. }));
     assert!(refused(&plan(ios_26, "F50")));
+    assert!(matches!(plan(untested_future, "F07"), Decision::Add { .. }));
+    assert!(refused(&plan(untested_future, "F50")));
     assert!(refused(&plan("", "F07")));
     assert!(matches!(plan("", "F39"), Decision::Add { .. }));
 }

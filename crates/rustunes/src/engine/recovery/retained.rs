@@ -346,15 +346,23 @@ where
                 ensure!(rebuilt==attempt.prepared.operation,"insertion does not rebuild from exact permanent source and before catalog");
                 let expected=ExpectedInsert {track_id:attempt.prepared.content.track_pid,album_id:album,artist_id:artist,path:&attempt.prepared.content.path,file_bytes:audio_bytes,metadata:(&source).into(),presented:true};
                 // The full SQL model covers an ordinary insertion's usual
-                // shape; any other is proven as the insertion itself was.
+                // shape; any other (including an unmodelled table layout at a
+                // tested version) is proven as the insertion itself was.
                 if ordinary_sql::covers(&attempt.prepared,&source,&retained.before)? {
                     let attributes = afc.stat(&attempt.prepared.content.path).await?.context("ordinary permanent target is absent")?;
                     control.check()?;
-                    let proof = ordinary_bridge::verify_catalog(&attempt,&retained,current,&source,
-                        &expected,&options,control,&attributes)?;
-                    managed_preservation_required = proof.managed_preservation_required;
-                    ordinary_attributes = Some(attributes);
-                    proof.evidence
+                    match ordinary_bridge::verify_catalog(&attempt,&retained,current,&source,
+                        &expected,&options,control,&attributes) {
+                        Ok(proof) => {
+                            managed_preservation_required = proof.managed_preservation_required;
+                            ordinary_attributes = Some(attributes);
+                            proof.evidence
+                        }
+                        Err(error) if error.is::<ordinary_sql::UnqualifiedLayout>() => {
+                            serde_json::to_value(insert_verification::verify_insert(&retained.before,&current.catalog,&expected)?)?
+                        }
+                        Err(error) => return Err(error),
+                    }
                 } else {
                     serde_json::to_value(insert_verification::verify_insert(&retained.before,&current.catalog,&expected)?)?
                 }

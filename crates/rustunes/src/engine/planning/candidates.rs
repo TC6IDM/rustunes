@@ -108,14 +108,14 @@ fn allocation_context(catalog: &Catalog, journal: Option<&Journal>) -> Result<Al
 /// The folders new tracks go in. On a phone with no folder (one `rustunes
 /// init` prepared), and on any library whose shape the full SQL model of
 /// recovery does not cover (not `modelled`: a library the phone built new,
-/// the shape `init` prepares on iOS 27.2, or iOS 26's), Apple's own set
-/// `F00` to `F49` (docs/02 §12) besides the folders in use, so tracks spread
-/// over them as Apple's sync spreads them, not into the one folder a first
-/// track went in. The phone creates a missing folder and registers it in
-/// `base_location` when it moves the first file in (observed on iOS 27.2,
-/// docs/04 §4.4). A modelled library keeps to the folders it uses: the
-/// recovery model of a single insertion (`ordinary_sql`) expects its folder
-/// registered already. The planner accepts the same folders.
+/// iOS 26's, or an untested future version), Apple's own set `F00` to `F49`
+/// (docs/02 §12) besides the folders in use, so tracks spread over them as
+/// Apple's sync spreads them, not into the one folder a first track went in.
+/// The phone creates a missing folder and registers it in `base_location` when
+/// it moves the first file in (observed on iOS 27.2, docs/04 §4.4). A modelled
+/// library keeps to the folders it uses: the recovery model of a single
+/// insertion (`ordinary_sql`) expects its folder registered already. The
+/// planner accepts the same folders.
 pub(crate) fn destination_folders(known: Vec<String>, modelled: bool) -> Vec<String> {
     if !known.is_empty() && modelled {
         return known;

@@ -42,6 +42,18 @@ pub const LAYOUT_SHA256: &str = "282f0a1114d01c831e691f47b5071743f530936c81efb3d
 /// `item_state`).
 pub const BUILT_NEW_LAYOUT_SHA256: &str =
     "c2b315ede376aa40cbad756979092addbd49299f327f28f3ae84bb7b475bb0b8";
+/// `Snapshot::layout_hash` of the same 45 tables on iOS 27.3.1 (user_version
+/// 2420000), inferred for a database migrated from an older iOS by applying
+/// the observed `album.has_all_tracks` and `item_store.visual_traits` changes
+/// to `LAYOUT_SHA256` (docs/09, section 8.5).
+pub const IOS_27_3_LAYOUT_SHA256: &str =
+    "c335cf30e3826137d27e82d3c0f6187a536694e24a2cab0126a4531cbd6719c2";
+/// `Snapshot::layout_hash` of the same 45 tables on iOS 27.3.1 (user_version
+/// 2420000; observed on a built-new library updated to 27.3.1): the built-new
+/// `item_state` and `entity_revision`, with `album.has_all_tracks` in place of
+/// `is_followed` and `item_store.visual_traits` added (docs/09, section 8.5).
+pub const IOS_27_3_BUILT_NEW_LAYOUT_SHA256: &str =
+    "05d25fcc28c2ecaa16ce9015bced38c3d54248b32907ee2702be6b6d309c7706";
 /// `Snapshot::layout_hash` of the same 45 tables on iOS 26.6.2 and 26.7.3
 /// (user_version 2350000), in a database migrated from an older iOS: `album`
 /// without the eight columns iOS 27 has at its end and `item_store` without
@@ -182,15 +194,19 @@ impl Snapshot {
             .collect();
         Ok(hex(&Sha256::digest(serde_json::to_vec(&layout)?)))
     }
-    /// At or above the modelled user_version floor, with the table layout
-    /// that the full-table models were written against.
+    /// At or above the modelled user_version floor, with a migrated table
+    /// layout that the full-table models were written against.
     pub fn layout_qualified(&self) -> Result<bool> {
-        Ok(self.version >= super::MODELLED_USER_VERSION_FLOOR
-            && self.layout_hash()? == LAYOUT_SHA256)
+        let layout = self.layout_hash()?;
+        Ok(
+            self.version >= super::MODELLED_USER_VERSION_FLOOR && layout == LAYOUT_SHA256
+                || self.version >= 2_420_000 && layout == IOS_27_3_LAYOUT_SHA256,
+        )
     }
-    /// `layout_qualified`; or at or above that floor with the layout of a
-    /// database built new (`BUILT_NEW_LAYOUT_SHA256`); or at or above the
-    /// reader's floor with iOS 26's layout (`IOS_26_LAYOUT_SHA256`).
+    /// `layout_qualified`; or at or above the floor for a database built new
+    /// (`BUILT_NEW_LAYOUT_SHA256` from 2400060, `IOS_27_3_BUILT_NEW_LAYOUT_SHA256`
+    /// from 2420000); or at or above the reader's floor with iOS 26's layout
+    /// (`IOS_26_LAYOUT_SHA256`).
     /// Enough for a check that compares two captures of one database, builds
     /// no `item_state` row and names no column iOS 26 lacks.
     pub fn layout_observed(&self) -> Result<bool> {
@@ -198,6 +214,7 @@ impl Snapshot {
         Ok(self.layout_qualified()?
             || self.version >= super::MODELLED_USER_VERSION_FLOOR
                 && layout == BUILT_NEW_LAYOUT_SHA256
+            || self.version >= 2_420_000 && layout == IOS_27_3_BUILT_NEW_LAYOUT_SHA256
             || self.version >= super::USER_VERSION_FLOOR && layout == IOS_26_LAYOUT_SHA256)
     }
 }
@@ -1062,6 +1079,65 @@ mod layout_tests {
             let changed = snapshot(&fixture.before);
             fs::remove_dir_all(&fixture.dir).unwrap();
             assert!(!changed.layout_observed().unwrap(), "{sql}");
+        }
+    }
+
+    #[test]
+    fn an_ios_27_3_database_has_its_own_layouts() {
+        let migrated = NativeFixture::ios_27_3();
+        let wide = snapshot(&migrated.before);
+        assert_eq!(wide.version, 2_420_000);
+        assert_eq!(wide.tables.len(), 45);
+        assert_eq!(wide.table("item_state").unwrap().columns.len(), 64);
+        assert_eq!(wide.table("album").unwrap().columns.len(), 35);
+        assert_eq!(wide.table("item_store").unwrap().columns.len(), 63);
+        assert_eq!(wide.layout_hash().unwrap(), IOS_27_3_LAYOUT_SHA256);
+        assert!(wide.layout_qualified().unwrap() && wide.layout_observed().unwrap());
+        let mut older = wide.clone();
+        older.version = 2_410_000;
+        assert!(!older.layout_qualified().unwrap() && !older.layout_observed().unwrap());
+
+        let built_new = NativeFixture::ios_27_3_built_new();
+        let narrow = snapshot(&built_new.before);
+        assert_eq!(narrow.version, 2_420_000);
+        assert_eq!(
+            narrow.schema_hash().unwrap(),
+            "620be2402367a9409303502b24e64aab13207a72fe0bb4879fc434dc2f851879"
+        );
+        assert_eq!(narrow.tables.len(), 45);
+        assert_eq!(narrow.table("item_state").unwrap().columns.len(), 52);
+        assert_eq!(narrow.table("album").unwrap().columns.len(), 35);
+        assert_eq!(narrow.table("item_store").unwrap().columns.len(), 63);
+        assert_eq!(
+            narrow.layout_hash().unwrap(),
+            IOS_27_3_BUILT_NEW_LAYOUT_SHA256
+        );
+        assert!(!narrow.layout_qualified().unwrap() && narrow.layout_observed().unwrap());
+        let mut older = narrow.clone();
+        older.version = 2_410_000;
+        assert!(!older.layout_qualified().unwrap() && !older.layout_observed().unwrap());
+
+        for fixture in [migrated, built_new] {
+            fs::remove_dir_all(&fixture.dir).unwrap();
+        }
+        for sql in [
+            "ALTER TABLE album ADD COLUMN unmodelled TEXT",
+            "ALTER TABLE item_store ADD COLUMN unmodelled TEXT",
+            "DROP TABLE lyrics",
+        ] {
+            for fixture in [
+                NativeFixture::ios_27_3(),
+                NativeFixture::ios_27_3_built_new(),
+            ] {
+                Connection::open(&fixture.before)
+                    .unwrap()
+                    .execute_batch(sql)
+                    .unwrap();
+                let changed = snapshot(&fixture.before);
+                fs::remove_dir_all(&fixture.dir).unwrap();
+                assert!(!changed.layout_qualified().unwrap(), "{sql}");
+                assert!(!changed.layout_observed().unwrap(), "{sql}");
+            }
         }
     }
 }

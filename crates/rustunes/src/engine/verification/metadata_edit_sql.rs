@@ -551,7 +551,8 @@ impl Model<'_> {
                 | "release_event_aux_info"
                 | "content_timestamp"
                 | "expected_release_date"
-                | "is_followed",
+                | "is_followed"
+                | "has_all_tracks",
             ) => zero,
             (
                 Class::Album,
