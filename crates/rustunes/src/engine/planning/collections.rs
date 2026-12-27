@@ -112,6 +112,7 @@ impl PlannedTrack {
 struct Artist {
     name: String,
     pid: u64,
+    internal_id: Option<i64>,
     pending: bool,
 }
 #[derive(Clone)]
@@ -119,6 +120,7 @@ struct Album {
     name: String,
     pid: u64,
     artist: u64,
+    artist_internal_id: Option<i64>,
     compilation_group: bool,
     has_compilation_tracks: bool,
     pending: bool,
@@ -140,9 +142,10 @@ impl Planner {
     /// renamed groups"). An emptied album keeps its `all_compilations`; when
     /// that is set, a compilation track may refill it as it would a new
     /// compilation album (`clear` can leave an album so, section 3). A group
-    /// no sync made (sync ID 0: the phone's own, for an entry outside the
-    /// library) is matched by name only to refuse the track, as a metadata
-    /// edit refuses to join one.
+    /// no sync made (`sync_id` 0: the phone's own, for an entry outside the
+    /// library) is matched by name and given a fresh PID, which the phone
+    /// writes into its `sync_id` while keeping the phone's own columns intact;
+    /// ambiguous groups and compilation mismatches are still refused.
     pub fn new(catalog: &Catalog, reserved_ids: &BTreeSet<u64>) -> Self {
         Self {
             snapshot: Snapshot::of(catalog),
@@ -158,6 +161,7 @@ impl Planner {
                 .map(|a| Artist {
                     name: a.name.clone(),
                     pid: a.sync_id,
+                    internal_id: Some(a.internal_id),
                     pending: false,
                 })
                 .collect(),
@@ -169,6 +173,7 @@ impl Planner {
                     name: a.name.clone(),
                     pid: a.sync_id,
                     artist: a.artist_sync_id,
+                    artist_internal_id: Some(a.artist_internal_id),
                     compilation_group: a.all_compilations || a.has_compilation_tracks,
                     has_compilation_tracks: a.has_compilation_tracks
                         || a.live_track_count == 0 && a.all_compilations,
@@ -238,46 +243,53 @@ impl Planner {
         let matching_artists: Vec<_> = self
             .artists
             .iter()
-            .filter(|a| same_name(&a.name, scalar.artist))
+            .enumerate()
+            .filter(|(_, a)| same_name(&a.name, scalar.artist))
+            .map(|(i, _)| i)
             .collect();
-        ensure!(
-            matching_artists.iter().all(|a| a.pid != 0),
-            "album artist {:?} has no sync id and cannot be joined",
-            scalar.artist
-        );
         ensure!(
             matching_artists.len() <= 1,
             "ambiguous artist grouping; no new identity allocated"
         );
-        let (artist, new_artist, pending_artist) = if let Some(found) = matching_artists.first() {
-            (found.pid, false, found.pending)
-        } else {
-            (
-                allocate(
+        let artist_internal_id = matching_artists
+            .first()
+            .and_then(|&idx| self.artists[idx].internal_id);
+        let artist_plan = match matching_artists.first().copied() {
+            Some(idx) if self.artists[idx].pid != 0 => GroupPlan::Reuse {
+                pid: self.artists[idx].pid,
+                pending: self.artists[idx].pending,
+            },
+            claimed_idx => {
+                let pid = allocate(
                     candidates
                         .artist
                         .context("new artist candidate PID required")?,
                     &mut allocated,
-                )?,
-                true,
-                false,
-            )
+                )?;
+                match claimed_idx {
+                    Some(idx) => GroupPlan::Claim { idx, pid },
+                    None => GroupPlan::Create { pid },
+                }
+            }
         };
+        let artist = artist_plan.pid();
         let matching_albums: Vec<_> = self
             .albums
             .iter()
-            .filter(|a| a.artist == artist && same_name(&a.name, scalar.album))
+            .enumerate()
+            .filter(|(_, a)| {
+                (a.artist == artist
+                    || (artist_internal_id.is_some() && a.artist_internal_id == artist_internal_id))
+                    && same_name(&a.name, scalar.album)
+            })
+            .map(|(i, _)| i)
             .collect();
-        ensure!(
-            matching_albums.iter().all(|a| a.pid != 0),
-            "album {:?} by this album artist has no sync id and cannot be joined",
-            scalar.album
-        );
         ensure!(
             matching_albums.len() <= 1,
             "ambiguous album grouping; no new identity allocated"
         );
-        let (album, new_album, pending_album) = if let Some(found) = matching_albums.first() {
+        if let Some(&idx) = matching_albums.first() {
+            let found = &self.albums[idx];
             ensure!(
                 !found.compilation_group || scalar.album_artist.is_some(),
                 "compilation or mixed album reuse requires explicit album artist"
@@ -286,48 +298,76 @@ impl Planner {
                 scalar.compilation != Some(true) || found.has_compilation_tracks,
                 "first compilation in an ordinary album requires a qualified aggregate transition"
             );
-            (found.pid, false, found.pending)
-        } else {
-            (
-                allocate(
+        }
+        let album_plan = match matching_albums.first().copied() {
+            Some(idx) if self.albums[idx].pid != 0 => GroupPlan::Reuse {
+                pid: self.albums[idx].pid,
+                pending: self.albums[idx].pending,
+            },
+            claimed_idx => {
+                let pid = allocate(
                     candidates
                         .album
                         .context("new album candidate PID required")?,
                     &mut allocated,
-                )?,
-                true,
-                false,
-            )
+                )?;
+                match claimed_idx {
+                    Some(idx) => GroupPlan::Claim { idx, pid },
+                    None => GroupPlan::Create { pid },
+                }
+            }
         };
+        let album = album_plan.pid();
         let mut new_collection_ids = BTreeSet::new();
         let mut pending_collection_ids = BTreeSet::new();
-        for (id, is_new, pending) in [
-            (artist, new_artist, pending_artist),
-            (album, new_album, pending_album),
-        ] {
-            if is_new {
-                new_collection_ids.insert(id);
+        for plan in [&artist_plan, &album_plan] {
+            if plan.allocates_pid() {
+                new_collection_ids.insert(plan.pid());
             }
-            if pending {
-                pending_collection_ids.insert(id);
+            if plan.is_pending() {
+                pending_collection_ids.insert(plan.pid());
             }
         }
-        if new_artist {
-            self.artists.push(Artist {
-                name: scalar.artist.into(),
-                pid: artist,
-                pending: true,
-            });
+        match artist_plan {
+            GroupPlan::Reuse { .. } => {}
+            GroupPlan::Claim { idx, pid } => {
+                self.artists[idx].pid = pid;
+                self.artists[idx].pending = true;
+                if let Some(internal_id) = artist_internal_id {
+                    for a in &mut self.albums {
+                        if a.artist_internal_id == Some(internal_id) {
+                            a.artist = pid;
+                        }
+                    }
+                }
+            }
+            GroupPlan::Create { pid } => {
+                self.artists.push(Artist {
+                    name: scalar.artist.into(),
+                    pid,
+                    internal_id: None,
+                    pending: true,
+                });
+            }
         }
-        if new_album {
-            self.albums.push(Album {
-                name: scalar.album.into(),
-                pid: album,
-                artist,
-                compilation_group: scalar.compilation == Some(true),
-                has_compilation_tracks: scalar.compilation == Some(true),
-                pending: true,
-            });
+        match album_plan {
+            GroupPlan::Reuse { .. } => {}
+            GroupPlan::Claim { idx, pid } => {
+                self.albums[idx].pid = pid;
+                self.albums[idx].artist = artist;
+                self.albums[idx].pending = true;
+            }
+            GroupPlan::Create { pid } => {
+                self.albums.push(Album {
+                    name: scalar.album.into(),
+                    pid,
+                    artist,
+                    artist_internal_id,
+                    compilation_group: scalar.compilation == Some(true),
+                    has_compilation_tracks: scalar.compilation == Some(true),
+                    pending: true,
+                });
+            }
         }
         self.occupied.extend(allocated);
         self.planned_tracks += 1;
@@ -350,6 +390,28 @@ struct GroupFields<'a> {
     compilation: Option<bool>,
 }
 
+enum GroupPlan {
+    Reuse { pid: u64, pending: bool },
+    Claim { idx: usize, pid: u64 },
+    Create { pid: u64 },
+}
+
+impl GroupPlan {
+    fn pid(&self) -> u64 {
+        match *self {
+            Self::Reuse { pid, .. } | Self::Claim { pid, .. } | Self::Create { pid } => pid,
+        }
+    }
+
+    fn allocates_pid(&self) -> bool {
+        matches!(self, Self::Claim { .. } | Self::Create { .. })
+    }
+
+    fn is_pending(&self) -> bool {
+        matches!(self, Self::Reuse { pending: true, .. })
+    }
+}
+
 fn mpeg_binding(source: &PreparedSource) -> Result<[u8; 32]> {
     let (metadata, timing) = source.coded_insert_fields()?;
     let mut h = Sha256::new();
@@ -362,11 +424,7 @@ fn mpeg_binding(source: &PreparedSource) -> Result<[u8; 32]> {
     Ok(h.finalize().into())
 }
 
-/// A documented subset of native IsEqualUText: never split delimiters, apply
-/// Unicode case folding, or discard whitespace. Case aliases match only ASCII.
-fn same_name(left: &str, right: &str) -> bool {
-    left == right || (left.is_ascii() && right.is_ascii() && left.eq_ignore_ascii_case(right))
-}
+use music_protocol::catalogue::same_ascii_name as same_name;
 
 pub(crate) fn source_binding(source: &Metadata) -> Result<[u8; 32]> {
     let bytes = serde_json::to_vec(&(
@@ -404,12 +462,14 @@ mod tests {
             artists: vec![Artist {
                 name: "First artist".into(),
                 pid: 2000,
+                internal_id: None,
                 pending: false,
             }],
             albums: vec![Album {
                 name: "Example album".into(),
                 pid: 3000,
                 artist: 2000,
+                artist_internal_id: None,
                 compilation_group: false,
                 has_compilation_tracks: false,
                 pending: false,
@@ -594,37 +654,159 @@ mod tests {
     }
 
     #[test]
-    fn groups_no_sync_made_are_never_joined() {
+    fn groups_no_sync_made_are_claimed_with_new_ids() {
         let catalog = music_protocol::test_support::catalogue::modified_collection_catalog(
             12,
             "INSERT INTO album_artist VALUES(23,0,'Streamed Artist',NULL);
+             INSERT INTO album_artist VALUES(24,0,'Other Streamed Artist',NULL);
              INSERT INTO album VALUES(33,0,'Streamed Album',23,0,NULL);
-             INSERT INTO album VALUES(34,0,'Streamed Album',21,0,NULL);",
+             INSERT INTO album VALUES(34,0,'Streamed Album',21,0,NULL);
+             INSERT INTO album VALUES(35,0,'Streamed Album',24,1,NULL);",
         );
         let mut p = Planner::new(&catalog, &BTreeSet::new());
         let mut s = source();
         s.compilation = None;
+        // 1. New album under a phone-made album artist sends fresh PIDs for both.
+        s.album_artist = vec!["STREAMED ARTIST".into()];
+        s.album = vec!["Fresh Album".into()];
+        let first = p
+            .plan(
+                &s,
+                CandidateIds {
+                    track: 10000,
+                    album: Some(9000),
+                    artist: Some(8000),
+                },
+            )
+            .unwrap();
+        assert_eq!((first.artist_pid(), first.album_pid()), (8000, 9000));
+        assert_eq!(first.new_collection_ids(), &BTreeSet::from([8000, 9000]));
+        assert!(first.pending_collection_ids().is_empty());
+
+        // 2. Joining that same artist's phone-made album reuses the pending
+        // artist PID and sends a fresh album PID.
         s.album = vec!["Streamed Album".into()];
-        for (artist, refusal) in [
-            (
-                "STREAMED ARTIST",
-                "album artist \"STREAMED ARTIST\" has no sync id",
-            ),
-            (
-                "Synthetic Artist",
-                "album \"Streamed Album\" by this album artist",
-            ),
-        ] {
-            s.album_artist = vec![artist.into()];
-            let error = p.plan(&s, candidates(10000)).unwrap_err();
-            assert!(error.to_string().contains(refusal), "{error:#}");
-            assert!(!p.occupied.contains(&10000));
-        }
-        s.album = vec!["Synthetic Album".into()];
-        let plan = p.plan(&s, candidates(10000)).unwrap();
+        let second = p
+            .plan(
+                &s,
+                CandidateIds {
+                    track: 10001,
+                    album: Some(9001),
+                    artist: None,
+                },
+            )
+            .unwrap();
+        assert_eq!((second.artist_pid(), second.album_pid()), (8000, 9001));
+        assert_eq!(second.new_collection_ids(), &BTreeSet::from([9001]));
+        assert_eq!(second.pending_collection_ids(), &BTreeSet::from([8000]));
+
+        // 3. A further track in that claimed album reuses both pending PIDs.
+        let third = p
+            .plan(
+                &s,
+                CandidateIds {
+                    track: 10002,
+                    album: None,
+                    artist: None,
+                },
+            )
+            .unwrap();
+        assert_eq!((third.artist_pid(), third.album_pid()), (8000, 9001));
+        assert!(third.new_collection_ids().is_empty());
         assert_eq!(
-            (plan.album_pid(), plan.artist_pid()),
-            ((-31i64) as u64, (-21i64) as u64)
+            third.pending_collection_ids(),
+            &BTreeSet::from([8000, 9001])
+        );
+
+        // 4. A phone-made album under a host-synced artist reuses the
+        // host-synced artist PID and sends only the album PID.
+        s.album_artist = vec!["Synthetic Artist".into()];
+        s.album = vec!["Streamed Album".into()];
+        let fourth = p
+            .plan(
+                &s,
+                CandidateIds {
+                    track: 10003,
+                    album: Some(9002),
+                    artist: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            (fourth.artist_pid(), fourth.album_pid()),
+            ((-21i64) as u64, 9002)
+        );
+        assert_eq!(fourth.new_collection_ids(), &BTreeSet::from([9002]));
+        assert!(fourth.pending_collection_ids().is_empty());
+
+        // 5. A same-named phone-made album under a different phone-made artist
+        // stays distinct and keeps its own compilation flag.
+        s.album_artist = vec!["Other Streamed Artist".into()];
+        s.album = vec!["Streamed Album".into()];
+        s.compilation = Some(true);
+        let fifth = p
+            .plan(
+                &s,
+                CandidateIds {
+                    track: 10004,
+                    album: Some(9003),
+                    artist: Some(8001),
+                },
+            )
+            .unwrap();
+        assert_eq!((fifth.artist_pid(), fifth.album_pid()), (8001, 9003));
+        assert_eq!(fifth.new_collection_ids(), &BTreeSet::from([8001, 9003]));
+
+        // 6. A compilation track into an ordinary phone-made album still
+        // refuses atomically without mutating the artist or occupied PIDs.
+        let mut fresh = Planner::new(&catalog, &BTreeSet::new());
+        s.album_artist = vec!["Streamed Artist".into()];
+        s.album = vec!["Streamed Album".into()];
+        s.compilation = Some(true);
+        let error = fresh
+            .plan(
+                &s,
+                CandidateIds {
+                    track: 10010,
+                    album: Some(9010),
+                    artist: Some(8010),
+                },
+            )
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("aggregate transition"),
+            "{error:#}"
+        );
+        assert!(!fresh.occupied.contains(&10010) && !fresh.occupied.contains(&8010));
+        // The artist remained unclaimed after the failed attempt.
+        s.compilation = None;
+        let recovered = fresh
+            .plan(
+                &s,
+                CandidateIds {
+                    track: 10010,
+                    album: Some(9010),
+                    artist: Some(8010),
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            (recovered.artist_pid(), recovered.album_pid()),
+            (8010, 9010)
+        );
+
+        // 7. Ambiguity between host-synced and phone-made rows with the same
+        // name is still refused.
+        let ambiguous = music_protocol::test_support::catalogue::modified_collection_catalog(
+            12,
+            "INSERT INTO album_artist VALUES(23,0,'Synthetic Artist',NULL);",
+        );
+        s.album_artist = vec!["Synthetic Artist".into()];
+        s.album = vec!["Fresh Album".into()];
+        assert!(
+            Planner::new(&ambiguous, &BTreeSet::new())
+                .plan(&s, candidates(10020))
+                .is_err()
         );
     }
 
@@ -739,6 +921,7 @@ mod tests {
         p.artists.push(Artist {
             name: "FIRST ARTIST".into(),
             pid: 2001,
+            internal_id: None,
             pending: false,
         });
         assert!(p.plan(&s, candidates(10000)).is_err());

@@ -811,7 +811,9 @@ pub(crate) fn ensure_catalog(before: &Catalog, fresh: &Catalog) -> Result<()> {
             && before.primary_container_pid() == fresh.primary_container_pid()
             && before.persisted_media_anchor() == fresh.persisted_media_anchor()
             && before.albums() == fresh.albums()
+            && before.unsynced_albums() == fresh.unsynced_albums()
             && before.artists() == fresh.artists()
+            && before.unsynced_artists() == fresh.unsynced_artists()
             && before.composers() == fresh.composers()
             && before.track_composers() == fresh.track_composers()
             && before.stats_except_playback() == fresh.stats_except_playback()
@@ -851,7 +853,8 @@ pub(crate) fn ensure_catalog(before: &Catalog, fresh: &Catalog) -> Result<()> {
                     .map(|(k, v)| (*k, counts(*v)))
                     .collect::<Vec<_>>()
             && a.unmapped_source300_token_rows() == b.unmapped_source300_token_rows()
-            && a.orphan_album_cache_ids() == b.orphan_album_cache_ids(),
+            && a.orphan_album_cache_ids() == b.orphan_album_cache_ids()
+            && a.unsynced_album_cache_ids() == b.unsynced_album_cache_ids(),
         "artwork registrations or cache occupancy changed"
     );
     Ok(())

@@ -2158,9 +2158,7 @@ fn validate_relative(path: &str) -> Result<()> {
     );
     Ok(())
 }
-fn same_name(a: &str, b: &str) -> bool {
-    a == b || (a.is_ascii() && b.is_ascii() && a.eq_ignore_ascii_case(b))
-}
+use music_protocol::catalogue::same_ascii_name as same_name;
 /// Why the `convert-flac` setting leaves out `source`: a FLAC that cannot be
 /// converted without losing audio.
 pub(crate) fn unconvertible(

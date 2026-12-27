@@ -109,13 +109,17 @@ phone runs. Names in examples are placeholders.
   change, and removes members when it removes a track.
 - **No cloud, purchase or subscription handling.** Rows that are placeholders,
   cloud items, or of an unsupported type are blocked, not guessed at. Rows the
-  phone made itself have sync ID 0: an Apple Music track it streamed, a
+  phone made itself have `sync_id` 0: an Apple Music track it streamed, a
   purchase-history track, and the album and album artist it files one under
-  ([chapter 4](04-media-library-database.md), section 3.1). They are left
-  alone: no command lists, changes or removes them. One may hold a file the
-  phone can purge in a folder outside `iTunes_Control`, as the Music app's
-  streaming cache keeps a track played on the phone (`Music/Cache_LoFi` or
-  `Music/Cache`);
+  ([chapter 4](04-media-library-database.md), section 3.1). Phone-made tracks
+  are left alone: no command lists, changes or removes them. An insert may
+  claim an unambiguous phone-made album or album artist by sending a fresh PID,
+  which the phone writes into its `sync_id` while leaving phone-made tracks and
+  the row's existing columns intact (section 1.3;
+  [chapter 4](04-media-library-database.md), section 3.1). A phone-made track
+  may hold a file the phone can purge in a folder outside `iTunes_Control`, as
+  the Music app's streaming cache keeps a track played on the phone
+  (`Music/Cache_LoFi` or `Music/Cache`);
   rustunes never names a file there, so the file is left alone too. Any other
   file is refused, and the catalogue is not read: one under `iTunes_Control`,
   where new tracks are named, a location that does not join cleanly, or a file
@@ -148,7 +152,7 @@ reason the research gave.
 | A mirroring removal from an empty library, or while a library file cannot be read | An unmounted or emptied directory is not a request to empty the phone. Nothing is removed and the sync stops (section 4.5) |
 | Sources outside a verified format profile | Layer I and II MPEG audio, protected files, containers the phone does not list, pictures other than JPEG, PNG, GIF, BMP or TIFF, files over 64 MiB, sample rates and depths beyond the phone's advertised limits (section 9). Such a source is left out with its reason and the rest is sent (section 4.1), as is, with `convert-flac` on, a FLAC deeper than 24 bits or with more than two channels (section 9.5) |
 | Replacing album or artist groups wholesale | The phone finds a group by the first level of an ICU collation key of its name, so case and accents fold (`_CreateGroupingKeyFromCharacters`, `0x1d1a6fe10`, 24B119). On iOS 18.7.12 and 27.2 a later session looks for an album artist by its `artist_pid` first (`ML3ITunesSyncArtistImportItem::getDeduplicationPredicates`, 24B119 `0x1d1ab6cdc`, 18.7.12 `0x1b11b1fbc`). A new pid sent with an existing name lands in the existing row, which takes the new pid as its sync ID (`ML3ImportSession::_addAlbumArtist`, `0x1d1b51b18`, 24B119; chapter 04, sections 3.2 and 7.1). The phone collects emptied groups itself. The tool never edits a group it does not need to. Its own name comparison is narrower than the phone's: equal names, or equal ignoring ASCII case when both are ASCII (section 4.3) |
-| Adding a track to an album or album artist the phone made itself (sync ID 0) | What the phone does when a sync names a new PID with such a group's name is not known. The track is a grouping conflict, as with an ambiguous group, and a metadata edit refuses to join such a group. DESIGN, refusal verified in tests |
+| Joining a metadata edit to an album or album artist the phone made itself (sync ID 0) | Inserts claim an unambiguous `sync_id` 0 album artist or album by sending a fresh PID, which the phone writes into its `sync_id` while keeping its existing columns and `sync_id` 0 members intact (CONFIRMED on a phone; chapter 04, section 3.1). A metadata edit still refuses to join such a group, because the edit model does not yet model claiming a `sync_id` 0 row. DESIGN, refusal verified in tests |
 | Operation files above 500 operations | `--batch-size` counts operations and is at most 499, so with `update_db_info` no staged file exceeds the 500 operations Apple's host puts in one file; metadata sessions are packed to the same bound, and a Clear of more than 499 playlists is refused (section 5.1). Insert and removal sessions of 200 and of 499 are verified on the phone, and 499 is the default. What the phone does with a session of several operation files has not been run, so none is staged (its code reads them in name order inside one import session, chapter 02, section 8.1) |
 | A second write while one is outstanding | One native write at a time, enforced in Rust and by SQL triggers (section 3.4) |
 

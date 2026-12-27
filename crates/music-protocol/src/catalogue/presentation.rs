@@ -2,7 +2,10 @@
 //! it is sent to. The sender and the insert verifier both take them from here.
 use anyhow::{Context, Result};
 
-use crate::{catalogue::sqlite::Catalog, media::metadata::ScalarMetadata};
+use crate::{
+    catalogue::{same_ascii_name, sqlite::Catalog},
+    media::metadata::ScalarMetadata,
+};
 
 /// What an insert sends besides the names: Apple's `sort_*` fields and
 /// `comment`.
@@ -18,29 +21,62 @@ pub struct Presentation<'a> {
     pub comment: Option<&'a str>,
 }
 
+fn unique_match<T>(mut matches: impl Iterator<Item = T>) -> Option<T> {
+    let first = matches.next();
+    first.filter(|_| matches.next().is_none())
+}
+
 /// The presentation of `source` inserted into `before` under the album and
 /// album artist the plan gave it. The phone keeps one sort name per group and
 /// takes the last one sent, so a group the track joins is sent its stored
 /// sort name and no other track's order changes: the album and album artist
-/// the plan reuses by id, the track artist and composer the phone files it
-/// under by name. A new group takes the track's own (its sort tag, or its
-/// name without a leading article).
+/// the plan reuses by id (or claims from a phone-made row by name), the track
+/// artist and composer the phone files it under by name. A new group, or a
+/// claimed group whose stored sort name is NULL, takes the track's own (its
+/// sort tag, or its name without a leading article).
 pub fn presentation<'a>(
     source: &ScalarMetadata<'a>,
     before: &'a Catalog,
     album_pid: u64,
     artist_pid: u64,
 ) -> Result<Presentation<'a>> {
-    let album = before
-        .albums()
-        .values()
-        .find(|album| album.sync_id == album_pid)
-        .and_then(|album| album.sort_name.as_deref());
-    let album_artist = before
+    let synced_artist = before
         .artists()
         .values()
-        .find(|artist| artist.sync_id == artist_pid)
+        .find(|artist| artist.sync_id == artist_pid);
+    let unsynced_artist = synced_artist
+        .is_none()
+        .then(|| {
+            unique_match(
+                before
+                    .unsynced_artists()
+                    .values()
+                    .filter(|artist| same_ascii_name(&artist.name, source.effective_artist())),
+            )
+        })
+        .flatten();
+    let artist_internal_id = synced_artist
+        .or(unsynced_artist)
+        .map(|artist| artist.internal_id);
+    let album_artist = synced_artist
+        .or(unsynced_artist)
         .and_then(|artist| artist.sort_name.as_deref());
+    let synced_album = before
+        .albums()
+        .values()
+        .find(|album| album.sync_id == album_pid);
+    let unsynced_album = if synced_album.is_none()
+        && let Some(artist_id) = artist_internal_id
+    {
+        unique_match(before.unsynced_albums().values().filter(|album| {
+            album.artist_internal_id == artist_id && same_ascii_name(&album.name, source.album)
+        }))
+    } else {
+        None
+    };
+    let album = synced_album
+        .or(unsynced_album)
+        .and_then(|album| album.sort_name.as_deref());
     let composer = match source.composer {
         Some(name) => match before.composer_for_label(name)? {
             Some(row) => Some(
@@ -171,5 +207,27 @@ mod tests {
                 .sort_album_artist,
             None
         );
+    }
+
+    #[test]
+    fn claimed_phone_made_groups_preserve_non_null_sort_and_fall_back_from_null() {
+        let catalog = crate::test_support::catalogue::modified_collection_catalog(
+            12,
+            "INSERT INTO album_artist VALUES(23,0,'The Streamed Artist','Streamed Artist, The');
+             INSERT INTO album VALUES(33,0,'The Streamed Album',23,0,'Streamed Album, The');
+             INSERT INTO album_artist VALUES(24,0,'The Null Artist',NULL);
+             INSERT INTO album VALUES(34,0,'The Null Album',24,0,NULL);",
+        );
+        let mut tagged = source("Song", "The Streamed Artist", "The Streamed Album");
+        tagged.album_artist = Some("THE STREAMED ARTIST");
+        let kept = presentation(&tagged, &catalog, 9000, 8000).unwrap();
+        assert_eq!(kept.sort_album, "Streamed Album, The");
+        assert_eq!(kept.sort_album_artist, Some("Streamed Artist, The"));
+
+        let mut null_sort = source("Song", "The Null Artist", "The Null Album");
+        null_sort.album_artist = Some("The Null Artist");
+        let derived = presentation(&null_sort, &catalog, 9001, 8001).unwrap();
+        assert_eq!(derived.sort_album, "Null Album");
+        assert_eq!(derived.sort_album_artist, Some("Null Artist"));
     }
 }

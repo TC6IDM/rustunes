@@ -53,10 +53,34 @@ fn refresh_requires_exact_projected_catalogue_and_artwork_despite_new_raw_hashes
         "UPDATE album SET album='changed'",
         "UPDATE composer SET sort_composer='different'",
         "INSERT INTO artwork VALUES('123',300,6,0,'aa/00000000000000000000000000000000000000')",
+        "INSERT INTO album_artist VALUES(23,0,'Streamed Artist',NULL)",
+        "INSERT INTO album VALUES(33,0,'Streamed Album',21,0,NULL)",
     ] {
         let changed = music_protocol::test_support::catalogue::modified_collection_catalog(89, sql);
         assert!(ensure_catalog(&before, &changed).is_err(), "{sql}");
     }
+    // Swapping cache IDs between two phone-made albums keeps occupied/cached
+    // sets and registration counts identical, yet still changes the catalogue.
+    let base_unsynced = "INSERT INTO album_artist VALUES(23,0,'Streamed Artist',NULL);
+        INSERT INTO album VALUES(33,0,'Streamed Album A',23,0,NULL);
+        INSERT INTO album VALUES(34,0,'Streamed Album B',23,0,NULL);
+        INSERT INTO artwork VALUES('555',300,6,0,'ab/00000000000000000000000000000000000000');
+        INSERT INTO artwork VALUES('556',300,6,0,'ac/00000000000000000000000000000000000000');";
+    let before_unsynced = music_protocol::test_support::catalogue::modified_collection_catalog(
+        89,
+        &format!(
+            "{base_unsynced}
+             INSERT INTO artwork_token VALUES(33,'555',300,6,4,0),(34,'556',300,6,4,0);"
+        ),
+    );
+    let swapped_unsynced = music_protocol::test_support::catalogue::modified_collection_catalog(
+        89,
+        &format!(
+            "{base_unsynced}
+             INSERT INTO artwork_token VALUES(33,'556',300,6,4,0),(34,'555',300,6,4,0);"
+        ),
+    );
+    assert!(ensure_catalog(&before_unsynced, &swapped_unsynced).is_err());
     assert!(
         ensure_catalog(
             &before,

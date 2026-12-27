@@ -144,6 +144,7 @@ impl Catalog {
             .values()
             .chain(album_cache_ids.values())
             .chain(orphan_album_cache_ids.values())
+            .chain(old.unsynced_album_cache_ids.values())
             .chain(&old.cached_ids)
             .copied()
             .collect();

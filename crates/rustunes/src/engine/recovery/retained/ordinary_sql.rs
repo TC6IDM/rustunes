@@ -109,8 +109,9 @@ struct Observed {
     stray_rows: StrayRows,
 }
 /// Whether the full SQL model covers this insertion: an artless one that
-/// creates its album and artist, with no composer, compilation or rating,
-/// into a database of the shape `rows` models (`full_model_shape`: the
+/// creates its album and artist (neither reusing a host-synced group nor
+/// claiming a phone-made `sync_id` 0 group), with no composer, compilation or
+/// rating, into a database of the shape `rows` models (`full_model_shape`: the
 /// migrated 64-column `item_state` and iOS 27's `album`; no insert into the
 /// built-new shape has been modelled, and iOS 26's `album` lacks columns
 /// `rows` builds), sending no Apple Music artist ID (the model's new album
@@ -118,12 +119,27 @@ struct Observed {
 /// the insertion itself was checked.
 pub(super) fn covers(p: &PreparedAttempt, source: &Metadata, before: &Catalog) -> Result<bool> {
     let scalar = source.projected()?;
+    let artist = scalar.effective_artist();
+    let claims_unsynced_artist = before
+        .unsynced_artists()
+        .values()
+        .any(|a| same_label(&a.name, artist));
+    let claims_unsynced_album = before.unsynced_albums().values().any(|album| {
+        same_label(&album.name, scalar.album)
+            && before
+                .artists()
+                .get(&album.artist_internal_id)
+                .or_else(|| before.unsynced_artists().get(&album.artist_internal_id))
+                .is_some_and(|a| same_label(&a.name, artist))
+    });
     Ok(before.full_model_shape()
         && music_protocol::protocol::alac::sent_apple_music_artist_id(&p.operation)?.is_none()
         && p.kind == AttemptKind::Insert
         && p.content.artwork.is_none()
         && p.new_album_pid.is_some()
         && p.new_artist_pid.is_some()
+        && !claims_unsynced_artist
+        && !claims_unsynced_album
         && scalar.composer.is_none()
         && scalar.compilation != Some(true)
         && scalar.content_rating.is_none_or(|n| n == 0))
@@ -560,6 +576,4 @@ fn destination(a: &Snapshot, path: &str) -> Result<i64> {
     }
     Ok(base)
 }
-fn same_label(a: &str, b: &str) -> bool {
-    a == b || (a.is_ascii() && b.is_ascii() && a.eq_ignore_ascii_case(b))
-}
+use music_protocol::catalogue::same_ascii_name as same_label;

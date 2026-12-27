@@ -286,6 +286,8 @@ struct View<'a> {
     cached_objects: &'a BTreeMap<(u32, i64), CachedArtwork>,
     track_art: &'a BTreeMap<u64, u32>,
     album_art: &'a BTreeMap<u64, u32>,
+    orphan_album_art: &'a BTreeMap<i64, u32>,
+    unsynced_album_art: &'a BTreeMap<i64, u32>,
 }
 
 impl<'a> From<&'a Catalog> for View<'a> {
@@ -307,6 +309,8 @@ impl<'a> From<&'a Catalog> for View<'a> {
             cached_objects: catalog.artwork().cached_objects(),
             track_art: catalog.artwork().track_cache_ids(),
             album_art: catalog.artwork().album_cache_ids(),
+            orphan_album_art: catalog.artwork().orphan_album_cache_ids(),
+            unsynced_album_art: catalog.artwork().unsynced_album_cache_ids(),
         }
     }
 }
@@ -575,6 +579,8 @@ fn rest_of_views(
                 .album_art
                 .iter()
                 .all(|(album, id)| id != prior || (*album == target.album_sync_id && album_moved))
+            && !before.orphan_album_art.values().any(|id| id == prior)
+            && !before.unsynced_album_art.values().any(|id| id == prior)
         {
             expected_occupied.remove(prior);
         }
@@ -1322,6 +1328,83 @@ mod tests {
                 &listening
             )
             .is_err()
+        );
+    }
+
+    #[test]
+    fn cover_step_keeps_uncached_prior_cache_id_when_shared_with_phone_made_or_orphan_album() {
+        let new_cover =
+            "INSERT INTO artwork VALUES('100',300,6,0,'aa/00000000000000000000000000000000000000');
+            INSERT INTO artwork_token VALUES(1,'100',300,1,0,0),(31,'100',300,6,4,0);";
+
+        // Shared with a phone-made (sync_id 0) album: 555 stays in the
+        // namespace when the target album takes 100, and losing 555 fails.
+        let before_phone_made = crate::test_support::catalogue::modified_collection_catalog(
+            13,
+            "INSERT INTO album VALUES(34,0,'Other Streamed Album',21,0,NULL);
+             INSERT INTO artwork_token VALUES(31,'555',300,6,4,0),(34,'555',300,6,4,0);",
+        );
+        let after_phone_made_kept = crate::test_support::catalogue::modified_collection_catalog(
+            14,
+            &format!(
+                "INSERT INTO album VALUES(34,0,'Other Streamed Album',21,0,NULL);
+                 INSERT INTO artwork_token VALUES(34,'555',300,6,4,0);
+                 {new_cover}"
+            ),
+        );
+        verify_independent_representative(
+            &before_phone_made,
+            &after_phone_made_kept,
+            u64::MAX,
+            100,
+        )
+        .unwrap();
+
+        let after_phone_made_lost = crate::test_support::catalogue::modified_collection_catalog(
+            14,
+            &format!(
+                "INSERT INTO album VALUES(34,0,'Other Streamed Album',21,0,NULL);
+                 {new_cover}"
+            ),
+        );
+        let error = verify_independent_representative(
+            &before_phone_made,
+            &after_phone_made_lost,
+            u64::MAX,
+            100,
+        )
+        .err()
+        .expect("shared phone-made cache ID left namespace");
+        assert!(
+            format!("{error:#}").contains("artwork namespace lost a prior ID"),
+            "{error:#}"
+        );
+
+        // Shared with an orphan album registration: 555 likewise stays in the
+        // namespace when the target album takes 100, and losing 555 fails.
+        let before_orphan = crate::test_support::catalogue::modified_collection_catalog(
+            13,
+            "INSERT INTO artwork_token VALUES(31,'555',300,6,4,0),(999,'555',300,6,4,0);",
+        );
+        let after_orphan_kept = crate::test_support::catalogue::modified_collection_catalog(
+            14,
+            &format!(
+                "INSERT INTO artwork_token VALUES(999,'555',300,6,4,0);
+                 {new_cover}"
+            ),
+        );
+        verify_independent_representative(&before_orphan, &after_orphan_kept, u64::MAX, 100)
+            .unwrap();
+
+        let after_orphan_lost =
+            crate::test_support::catalogue::modified_collection_catalog(14, new_cover);
+        let error =
+            verify_independent_representative(&before_orphan, &after_orphan_lost, u64::MAX, 100)
+                .err()
+                .expect("shared orphan cache ID left namespace");
+        assert!(
+            format!("{error:#}").contains("artwork namespace lost a prior ID"),
+            "{error:#}"
         );
     }
 }

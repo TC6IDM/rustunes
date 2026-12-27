@@ -1255,6 +1255,52 @@ fn ordinary_full_sql_covers_only_an_insertion_creating_its_groups() {
 }
 
 #[test]
+fn ordinary_full_sql_excludes_insertions_claiming_phone_made_groups() {
+    let temp = Temp::new();
+    let prepared = temp.prepared();
+    let mut source = metadata::read(&temp.0.join("source.m4a")).unwrap();
+    source.artist = vec!["Streamed Artist".into()];
+    source.album_artist.clear();
+    source.album = vec!["Streamed Album".into()];
+    let before = current().catalog;
+    assert!(ordinary_sql::covers(&prepared, &source, &before).unwrap());
+    // Claiming a phone-made (sync_id 0) album artist (exact or ASCII-case
+    // variant) must fall through to the catalogue verifier.
+    let unsynced_artist = music_protocol::test_support::catalogue::modified_collection_catalog(
+        13,
+        "INSERT INTO album_artist VALUES(23,0,'streamed artist',NULL);",
+    );
+    assert!(!ordinary_sql::covers(&prepared, &source, &unsynced_artist).unwrap());
+    // Same when claiming both a phone-made album artist and its phone-made album.
+    let unsynced_both = music_protocol::test_support::catalogue::modified_collection_catalog(
+        13,
+        "INSERT INTO album_artist VALUES(23,0,'Streamed Artist',NULL);
+         INSERT INTO album VALUES(33,0,'Streamed Album',23,0,NULL);",
+    );
+    assert!(!ordinary_sql::covers(&prepared, &source, &unsynced_both).unwrap());
+    // Defense-in-depth: a phone-made album linked by artist_internal_id to a
+    // matching host-synced album artist is excluded too.
+    let unsynced_album_under_synced_artist =
+        music_protocol::test_support::catalogue::modified_collection_catalog(
+            13,
+            "INSERT INTO album_artist VALUES(23,-23,'Streamed Artist',NULL);
+             INSERT INTO album VALUES(33,0,'streamed album',23,0,NULL);",
+        );
+    assert!(
+        !ordinary_sql::covers(&prepared, &source, &unsynced_album_under_synced_artist).unwrap()
+    );
+    // An unrelated phone-made album that shares only the album title under a
+    // different artist is not claimed and stays covered.
+    let unrelated_unsynced_album =
+        music_protocol::test_support::catalogue::modified_collection_catalog(
+            13,
+            "INSERT INTO album_artist VALUES(23,0,'Different Artist',NULL);
+             INSERT INTO album VALUES(33,0,'Streamed Album',23,0,NULL);",
+        );
+    assert!(ordinary_sql::covers(&prepared, &source, &unrelated_unsynced_album).unwrap());
+}
+
+#[test]
 fn a_recovered_insertion_records_the_source_its_retained_plan_named() {
     let temp = Temp::new();
     let plan = br#"{"source_root":"/library","sources":[]}"#;

@@ -154,10 +154,7 @@ impl<'a> Declared<'a> {
     }
 }
 
-/// The phone matches artist, album and composer names ignoring ASCII case.
-fn same_name(a: &str, b: &str) -> bool {
-    a == b || (a.is_ascii() && b.is_ascii() && a.eq_ignore_ascii_case(b))
-}
+use crate::catalogue::same_ascii_name as same_name;
 
 /// A name as the phone matches it.
 fn folded(name: &str) -> String {
@@ -394,7 +391,13 @@ fn verify_insert_with_policy(
             "prior track artwork registration changed"
         );
     }
-    for (id, cache) in before.artwork().album_cache_ids() {
+    let claimed_unsynced = claimed_unsynced_album_cache_ids(before, after);
+    for (id, cache) in before
+        .artwork()
+        .album_cache_ids()
+        .iter()
+        .chain(&claimed_unsynced)
+    {
         ensure!(
             after.artwork().album_cache_ids().get(id) == Some(cache),
             "prior album artwork registration changed"
@@ -794,7 +797,11 @@ fn note<'s, K: Ord>(sent: &mut Sent<'s, K>, key: K, sort: Option<&'s str>) {
 }
 
 /// A group's sort name after the insert: a prior group keeps it (a target
-/// joining it sent it back), a new one holds one its members sent.
+/// joining it sent it back), a new one holds one its members sent. A prior
+/// group whose sort name was NULL (such as a phone-made `sync_id` 0 row or a
+/// previously claimed one) and that a presented insert joined may keep NULL
+/// (as the phone's per-source import guard leaves it) or take one its members
+/// sent.
 fn sort_kept_or_sent(
     what: &str,
     old: Option<&Option<String>>,
@@ -803,6 +810,10 @@ fn sort_kept_or_sent(
 ) -> Result<()> {
     match (old, sent) {
         (_, Some(None)) => {}
+        (Some(None), Some(Some(sorts))) => ensure!(
+            new.is_none() || new.as_deref().is_some_and(|sort| sorts.contains(sort)),
+            "prior {what} sort name differs from prior NULL and what was sent"
+        ),
         (Some(old), _) => ensure!(new == old, "prior {what} changed its sort name"),
         (None, Some(Some(sorts))) => ensure!(
             new.as_deref().is_some_and(|sort| sorts.contains(sort)),
@@ -868,19 +879,27 @@ fn verify_presentation(
         }
     }
     let prior_albums: BTreeMap<_, _> = before.albums().values().map(|a| (a.sync_id, a)).collect();
-    for new in after.albums().values() {
+    for (id, new) in after.albums() {
+        let old = prior_albums
+            .get(&new.sync_id)
+            .copied()
+            .or_else(|| before.unsynced_albums().get(id));
         sort_kept_or_sent(
             "album",
-            prior_albums.get(&new.sync_id).map(|old| &old.sort_name),
+            old.map(|old| &old.sort_name),
             &new.sort_name,
             albums.get(&new.sync_id),
         )?;
     }
     let prior_artists: BTreeMap<_, _> = before.artists().values().map(|a| (a.sync_id, a)).collect();
-    for new in after.artists().values() {
+    for (id, new) in after.artists() {
+        let old = prior_artists
+            .get(&new.sync_id)
+            .copied()
+            .or_else(|| before.unsynced_artists().get(id));
         sort_kept_or_sent(
             "album artist",
-            prior_artists.get(&new.sync_id).map(|old| &old.sort_name),
+            old.map(|old| &old.sort_name),
             &new.sort_name,
             album_artists.get(&new.sync_id),
         )?;
@@ -1444,10 +1463,28 @@ fn verify_batch(
     })
 }
 
+/// Prior source-300 album cache IDs of phone-made (`sync_id` 0) albums that
+/// this insertion claimed, keyed by their newly assigned album PID.
+fn claimed_unsynced_album_cache_ids(before: &Catalog, after: &Catalog) -> BTreeMap<u64, u32> {
+    before
+        .artwork()
+        .unsynced_album_cache_ids()
+        .iter()
+        .filter_map(|(internal_id, &prior)| {
+            after
+                .albums()
+                .get(internal_id)
+                .map(|album| (album.sync_id, prior))
+        })
+        .collect()
+}
+
 /// Prior album cache IDs that may leave the namespace. An album that an
-/// interrupted batch pointed at a cover that never arrived registers an ID with
-/// no cached object; when the album takes a new member's cover, that ID leaves
-/// with its last registration, as for a single cover update.
+/// interrupted batch pointed at a cover that never arrived, or a claimed
+/// phone-made (`sync_id` 0) album with an uncached source-300 cache ID,
+/// registers an ID with no cached object; when the album takes a new member's
+/// cover, that ID leaves with its last registration, as for a single cover
+/// update.
 fn released_album_cache_ids(
     before: &Catalog,
     after: &Catalog,
@@ -1455,25 +1492,28 @@ fn released_album_cache_ids(
     covers: &BTreeMap<u64, u32>,
 ) -> BTreeSet<u32> {
     let (old, new) = (before.artwork(), after.artwork());
+    let claimed_unsynced = claimed_unsynced_album_cache_ids(before, after);
     old.album_cache_ids()
         .iter()
-        .filter(|(album, prior)| {
-            new.album_cache_ids().get(*album).is_some_and(|now| {
-                now != *prior
+        .chain(&claimed_unsynced)
+        .filter(|&(album, prior)| {
+            new.album_cache_ids().get(album).is_some_and(|now| {
+                *now != *prior
                     && expected
                         .iter()
-                        .any(|e| e.album_id == **album && covers.get(&e.track_id) == Some(now))
-            }) && !old.cached_ids().contains(*prior)
-                && !old.track_cache_ids().values().any(|id| id == *prior)
-                && !old.orphan_album_cache_ids().values().any(|id| id == *prior)
+                        .any(|e| e.album_id == *album && covers.get(&e.track_id) == Some(now))
+            }) && !old.cached_ids().contains(prior)
+                && !old.track_cache_ids().values().any(|id| id == prior)
+                && !old.orphan_album_cache_ids().values().any(|id| id == prior)
                 && old
                     .album_cache_ids()
                     .values()
-                    .filter(|id| id == prior)
+                    .chain(old.unsynced_album_cache_ids().values())
+                    .filter(|id| *id == prior)
                     .count()
                     == 1
         })
-        .map(|(_, prior)| *prior)
+        .map(|(_, &prior)| prior)
         .collect()
 }
 
@@ -1566,7 +1606,8 @@ fn verify_batch_covers(
             .get(album)
             .is_some_and(|caches| caches.contains(cache))
     };
-    for (album, cache) in old.album_cache_ids() {
+    let claimed_unsynced = claimed_unsynced_album_cache_ids(before, after);
+    for (album, cache) in old.album_cache_ids().iter().chain(&claimed_unsynced) {
         let now = new.album_cache_ids().get(album);
         ensure!(
             now == Some(cache) || now.is_some_and(|c| takes_member_cover(album, c)),
@@ -1575,7 +1616,10 @@ fn verify_batch_covers(
     }
     let mut inherited = 0;
     for (album, cache) in new.album_cache_ids() {
-        if old.album_cache_ids().contains_key(album) || takes_member_cover(album, cache) {
+        if old.album_cache_ids().contains_key(album)
+            || claimed_unsynced.get(album) == Some(cache)
+            || takes_member_cover(album, cache)
+        {
             continue;
         }
         ensure!(
@@ -3065,6 +3109,448 @@ Line two' WHERE item_pid=2;
         assert_eq!(
             before.artwork().album_cache_ids(),
             after.artwork().album_cache_ids()
+        );
+    }
+
+    #[test]
+    fn claiming_phone_made_groups_accepts_kept_null_sort_and_existing_source300_cover() {
+        let mut source = compilation_source("A", false);
+        source.compilation = None;
+        source.artist = vec!["Streamed Artist".into()];
+        source.album_artist = vec!["Streamed Artist".into()];
+        source.album = vec!["Streamed Album".into()];
+        let before = crate::test_support::catalogue::modified_collection_catalog(
+            12,
+            "INSERT INTO album_artist VALUES(23,0,'Streamed Artist',NULL);
+             INSERT INTO album VALUES(33,0,'Streamed Album',23,0,NULL);
+             INSERT INTO item_artist VALUES(42,0,'Streamed Artist',NULL);
+             INSERT INTO artwork VALUES('555',300,6,0,'ab/00000000000000000000000000000000000000');
+             INSERT INTO artwork_token VALUES(33,'555',300,6,4,0);",
+        );
+        assert_eq!(
+            before.artwork().unsynced_album_cache_ids().get(&33),
+            Some(&555)
+        );
+        let expected = [ExpectedInsert {
+            track_id: 10_000,
+            album_id: 9_000,
+            artist_id: 8_000,
+            path: "iTunes_Control/Music/F39/CLMD.m4a",
+            file_bytes: 1000,
+            metadata: (&source).into(),
+            presented: true,
+        }];
+        let base_after = |sort_aa: &str, sort_alb: &str| {
+            crate::test_support::catalogue::modified_collection_catalog(
+                13,
+                &format!(
+                    "INSERT INTO album_artist VALUES(23,8000,'Streamed Artist',{sort_aa});
+                     INSERT INTO album VALUES(33,9000,'Streamed Album',23,0,{sort_alb});
+                     INSERT INTO item_artist VALUES(42,0,'Streamed Artist',NULL);
+                     INSERT INTO artwork VALUES('555',300,6,0,'ab/00000000000000000000000000000000000000');
+                     INSERT INTO artwork_token VALUES(33,'555',300,6,4,0);
+                     INSERT INTO item VALUES(2,8,33,23,42,0,0,51,0,0,1,0,0);
+                     INSERT INTO item_store VALUES(2,10000);
+                     INSERT INTO item_extra VALUES(2,'Fixture A','CLMD.m4a',50.0,1000,0,0,0,NULL,0,0,'Fixture A',NULL);
+                     INSERT INTO item_state VALUES(2,0,1,1,1);
+                     INSERT INTO item_stats VALUES(2,0,0,0,0,0,0,0,0);"
+                ),
+            )
+        };
+        let none = BTreeSet::new();
+        let covers = BTreeMap::new();
+        // Kept NULL sort names (as iOS's per-source guard leaves them) and the
+        // pre-existing source-300 album registration verify cleanly.
+        let kept_null = base_after("NULL", "NULL");
+        let verified =
+            verify_insert_batch_covered(&before, &kept_null, &expected, &none, &none, &covers)
+                .unwrap();
+        assert_eq!(verified.new_artists, vec![format!("{:016x}", 8_000u64)]);
+        assert_eq!(verified.new_albums, vec![format!("{:016x}", 9_000u64)]);
+        // Filling the previously-NULL sort columns with the sent sort names is
+        // also accepted; an unrelated sort name is refused.
+        let filled = base_after("'Streamed Artist'", "'Streamed Album'");
+        verify_insert_batch_covered(&before, &filled, &expected, &none, &none, &covers).unwrap();
+        let bogus = base_after("'Wrong Sort'", "NULL");
+        assert!(
+            verify_insert_batch_covered(&before, &bogus, &expected, &none, &none, &covers).is_err()
+        );
+    }
+
+    #[test]
+    fn prior_null_sort_names_may_be_filled_only_for_joined_groups() {
+        let mut source = compilation_source("A", false);
+        source.compilation = None;
+        source.artist = vec!["Streamed Artist".into()];
+        source.album_artist = vec!["Streamed Artist".into()];
+        source.album = vec!["Streamed Album".into()];
+        // Previously claimed (already-synced) album_artist and album, plus a
+        // prior item_artist, all carrying NULL sort names from an earlier run.
+        let before = crate::test_support::catalogue::modified_collection_catalog(
+            12,
+            "INSERT INTO album_artist VALUES(23,8000,'Streamed Artist',NULL);
+             INSERT INTO album VALUES(33,9000,'Streamed Album',23,0,NULL);
+             INSERT INTO item_artist VALUES(42,0,'Streamed Artist',NULL);",
+        );
+        let expected = [ExpectedInsert {
+            track_id: 10_000,
+            album_id: 9_000,
+            artist_id: 8_000,
+            path: "iTunes_Control/Music/F39/SESS.m4a",
+            file_bytes: 1000,
+            metadata: (&source).into(),
+            presented: true,
+        }];
+        let after = |sort_aa: &str, sort_alb: &str, sort_ia: &str, extra: &str| {
+            crate::test_support::catalogue::modified_collection_catalog(
+                13,
+                &format!(
+                    "INSERT INTO album_artist VALUES(23,8000,'Streamed Artist',{sort_aa});
+                     INSERT INTO album VALUES(33,9000,'Streamed Album',23,0,{sort_alb});
+                     INSERT INTO item_artist VALUES(42,0,'Streamed Artist',{sort_ia});
+                     INSERT INTO item VALUES(2,8,33,23,42,0,0,51,0,0,1,0,0);
+                     INSERT INTO item_store VALUES(2,10000);
+                     INSERT INTO item_extra VALUES(2,'Fixture A','SESS.m4a',50.0,1000,0,0,0,NULL,0,0,'Fixture A',NULL);
+                     INSERT INTO item_state VALUES(2,0,1,1,1);
+                     INSERT INTO item_stats VALUES(2,0,0,0,0,0,0,0,0);
+                     {extra}"
+                ),
+            )
+        };
+        let none = BTreeSet::new();
+        let covers = BTreeMap::new();
+        let check = |cat: &Catalog| {
+            verify_insert_batch_covered(&before, cat, &expected, &none, &none, &covers)
+        };
+        // Keeping NULL remains valid.
+        check(&after("NULL", "NULL", "NULL", "")).unwrap();
+        // Prior item_artist with NULL sort name filled with sent sort_artist.
+        check(&after("NULL", "NULL", "'Streamed Artist'", "")).unwrap();
+        // Previously claimed (already-synced) album and album_artist filled on
+        // a later session with the sent sort names.
+        check(&after(
+            "'Streamed Artist'",
+            "'Streamed Album'",
+            "'Streamed Artist'",
+            "",
+        ))
+        .unwrap();
+        // Filling any joined group with an unrelated sort name still fails.
+        assert!(check(&after("'Wrong Sort'", "NULL", "NULL", "")).is_err());
+        assert!(check(&after("NULL", "'Wrong Sort'", "NULL", "")).is_err());
+        assert!(check(&after("NULL", "NULL", "'Wrong Sort'", "")).is_err());
+        // Mutating an untouched prior group whose sort name was NULL still
+        // fails, even to a sort name sent for another group.
+        for extra in [
+            "UPDATE album SET sort_album='Synthetic Album' WHERE album_pid=31;",
+            "UPDATE album_artist SET sort_album_artist='Synthetic Artist' WHERE album_artist_pid=21;",
+            "UPDATE item_artist SET sort_item_artist='Streamed Artist' WHERE item_artist_pid=41;",
+        ] {
+            assert!(
+                check(&after("NULL", "NULL", "NULL", extra)).is_err(),
+                "{extra}"
+            );
+        }
+    }
+
+    #[test]
+    fn claimed_phone_made_album_taking_member_cover_may_release_uncached_cache_id() {
+        let mut source = compilation_source("A", false);
+        source.compilation = None;
+        source.artist = vec!["Streamed Artist".into()];
+        source.album_artist = vec!["Streamed Artist".into()];
+        source.album = vec!["Streamed Album".into()];
+        let expected = [ExpectedInsert {
+            track_id: 10_000,
+            album_id: 9_000,
+            artist_id: 8_000,
+            path: "iTunes_Control/Music/F39/COVR.m4a",
+            file_bytes: 1000,
+            metadata: (&source).into(),
+            presented: true,
+        }];
+        let none = BTreeSet::new();
+        let covers = BTreeMap::from([(10_000, 600)]);
+        let before_with = |extra: &str| {
+            crate::test_support::catalogue::modified_collection_catalog(
+                12,
+                &format!(
+                    "INSERT INTO album_artist VALUES(23,0,'Streamed Artist',NULL);
+                     INSERT INTO album VALUES(33,0,'Streamed Album',23,0,NULL);
+                     INSERT INTO item_artist VALUES(42,0,'Streamed Artist',NULL);
+                     INSERT INTO artwork_token VALUES(33,'555',300,6,4,0);
+                     {extra}"
+                ),
+            )
+        };
+        let after_with = |extra: &str| {
+            crate::test_support::catalogue::modified_collection_catalog(
+                13,
+                &format!(
+                    "INSERT INTO album_artist VALUES(23,8000,'Streamed Artist',NULL);
+                     INSERT INTO album VALUES(33,9000,'Streamed Album',23,0,NULL);
+                     INSERT INTO item_artist VALUES(42,0,'Streamed Artist',NULL);
+                     INSERT INTO artwork VALUES('600',300,6,0,'aa/00000000000000000000000000000000000000');
+                     INSERT INTO artwork_token VALUES(2,'600',300,1,0,0);
+                     INSERT INTO item VALUES(2,8,33,23,42,0,0,51,0,0,1,0,0);
+                     INSERT INTO item_store VALUES(2,10000);
+                     INSERT INTO item_extra VALUES(2,'Fixture A','COVR.m4a',50.0,1000,0,0,0,NULL,0,0,'Fixture A',NULL);
+                     INSERT INTO item_state VALUES(2,0,1,1,1);
+                     INSERT INTO item_stats VALUES(2,0,0,0,0,0,0,0,0);
+                     {extra}"
+                ),
+            )
+        };
+        // Claiming the phone-made (sync_id 0) album with a covered member
+        // replaces its uncached source-300 cache ID 555 with 600 and releases
+        // 555.
+        let before = before_with("");
+        assert!(!before.artwork().cached_ids().contains(&555));
+        let replaced = after_with("INSERT INTO artwork_token VALUES(33,'600',300,6,4,0);");
+        let verified =
+            verify_insert_batch_covered(&before, &replaced, &expected, &none, &none, &covers)
+                .unwrap();
+        assert_eq!(verified.released_album_cache_ids, [555]);
+
+        // If 555 had a cached artwork row, it may not leave the namespace.
+        let before_cached = before_with(
+            "INSERT INTO artwork VALUES('555',300,6,0,'ab/00000000000000000000000000000000000000');",
+        );
+        let error = verify_insert_batch_covered(
+            &before_cached,
+            &replaced,
+            &expected,
+            &none,
+            &none,
+            &covers,
+        )
+        .err()
+        .expect("cached cache ID left namespace");
+        assert!(
+            format!("{error:#}").contains("namespace lost an ID"),
+            "{error:#}"
+        );
+
+        // Dropping 555 without replacing it with a member cover is refused.
+        let dropped_without_cover = after_with("");
+        let error = verify_insert_batch_covered(
+            &before,
+            &dropped_without_cover,
+            &expected,
+            &none,
+            &none,
+            &covers,
+        )
+        .err()
+        .expect("cache ID disappeared without member replacement");
+        assert!(
+            format!("{error:#}").contains("prior album artwork registration changed"),
+            "{error:#}"
+        );
+
+        // When 555 is shared with another phone-made album, it is not
+        // released: losing it from the namespace fails, while keeping the
+        // other album's cover registration succeeds with nothing released.
+        let before_shared = before_with(
+            "INSERT INTO album VALUES(34,0,'Other Streamed Album',23,0,NULL);
+             INSERT INTO artwork_token VALUES(34,'555',300,6,4,0);",
+        );
+        let lost_shared = after_with(
+            "INSERT INTO album VALUES(34,0,'Other Streamed Album',23,0,NULL);
+             INSERT INTO artwork_token VALUES(33,'600',300,6,4,0);",
+        );
+        let error = verify_insert_batch_covered(
+            &before_shared,
+            &lost_shared,
+            &expected,
+            &none,
+            &none,
+            &covers,
+        )
+        .err()
+        .expect("shared cache ID left namespace");
+        assert!(
+            format!("{error:#}").contains("namespace lost an ID"),
+            "{error:#}"
+        );
+
+        let kept_shared = after_with(
+            "INSERT INTO album VALUES(34,0,'Other Streamed Album',23,0,NULL);
+             INSERT INTO artwork_token VALUES(33,'600',300,6,4,0);
+             INSERT INTO artwork_token VALUES(34,'555',300,6,4,0);",
+        );
+        let verified = verify_insert_batch_covered(
+            &before_shared,
+            &kept_shared,
+            &expected,
+            &none,
+            &none,
+            &covers,
+        )
+        .unwrap();
+        assert!(verified.released_album_cache_ids.is_empty());
+
+        // Same reference-count guard when a host-synced album shares its
+        // uncached cache ID with a phone-made album.
+        let before_synced_shared = crate::test_support::catalogue::modified_collection_catalog(
+            12,
+            "INSERT INTO album_artist VALUES(23,8000,'Streamed Artist',NULL);
+             INSERT INTO album VALUES(33,9000,'Streamed Album',23,0,NULL);
+             INSERT INTO album VALUES(34,0,'Other Streamed Album',23,0,NULL);
+             INSERT INTO item_artist VALUES(42,0,'Streamed Artist',NULL);
+             INSERT INTO artwork_token VALUES(33,'555',300,6,4,0);
+             INSERT INTO artwork_token VALUES(34,'555',300,6,4,0);",
+        );
+        let error = verify_insert_batch_covered(
+            &before_synced_shared,
+            &lost_shared,
+            &expected,
+            &none,
+            &none,
+            &covers,
+        )
+        .err()
+        .expect("cache ID shared with phone-made album left namespace");
+        assert!(
+            format!("{error:#}").contains("namespace lost an ID"),
+            "{error:#}"
+        );
+
+        // Dropping a cached prior cache ID on a claimed phone-made album is
+        // refused even though the cached row keeps the ID in the namespace.
+        let dropped_cached = after_with(
+            "INSERT INTO artwork VALUES('555',300,6,0,'ab/00000000000000000000000000000000000000');",
+        );
+        let error = verify_insert_batch_covered(
+            &before_cached,
+            &dropped_cached,
+            &expected,
+            &none,
+            &none,
+            &covers,
+        )
+        .err()
+        .expect("claimed album dropped cached prior cache ID");
+        assert!(
+            format!("{error:#}").contains("prior album artwork registration changed"),
+            "{error:#}"
+        );
+
+        // Dropping a shared prior cache ID on a claimed phone-made album is
+        // refused even though the other album keeps the ID in the namespace.
+        let dropped_shared = after_with(
+            "INSERT INTO album VALUES(34,0,'Other Streamed Album',23,0,NULL);
+             INSERT INTO artwork_token VALUES(34,'555',300,6,4,0);",
+        );
+        let error = verify_insert_batch_covered(
+            &before_shared,
+            &dropped_shared,
+            &expected,
+            &none,
+            &none,
+            &covers,
+        )
+        .err()
+        .expect("claimed album dropped shared prior cache ID");
+        assert!(
+            format!("{error:#}").contains("prior album artwork registration changed"),
+            "{error:#}"
+        );
+    }
+
+    #[test]
+    fn single_insert_claiming_phone_made_album_must_preserve_prior_cache_id() {
+        let mut source = compilation_source("A", false);
+        source.compilation = None;
+        source.artist = vec!["Streamed Artist".into()];
+        source.album_artist = vec!["Streamed Artist".into()];
+        source.album = vec!["Streamed Album".into()];
+        let expected = ExpectedInsert {
+            track_id: 10_000,
+            album_id: 9_000,
+            artist_id: 8_000,
+            path: "iTunes_Control/Music/F39/CLM1.m4a",
+            file_bytes: 1000,
+            metadata: (&source).into(),
+            presented: true,
+        };
+        let before_with = |extra: &str| {
+            crate::test_support::catalogue::modified_collection_catalog(
+                12,
+                &format!(
+                    "INSERT INTO album_artist VALUES(23,0,'Streamed Artist',NULL);
+                     INSERT INTO album VALUES(33,0,'Streamed Album',23,0,NULL);
+                     INSERT INTO item_artist VALUES(42,0,'Streamed Artist',NULL);
+                     INSERT INTO artwork_token VALUES(33,'555',300,6,4,0);
+                     {extra}"
+                ),
+            )
+        };
+        let after_with = |extra: &str| {
+            crate::test_support::catalogue::modified_collection_catalog(
+                13,
+                &format!(
+                    "INSERT INTO album_artist VALUES(23,8000,'Streamed Artist',NULL);
+                     INSERT INTO album VALUES(33,9000,'Streamed Album',23,0,NULL);
+                     INSERT INTO item_artist VALUES(42,0,'Streamed Artist',NULL);
+                     INSERT INTO item VALUES(2,8,33,23,42,0,0,51,0,0,1,0,0);
+                     INSERT INTO item_store VALUES(2,10000);
+                     INSERT INTO item_extra VALUES(2,'Fixture A','CLM1.m4a',50.0,1000,0,0,0,NULL,0,0,'Fixture A',NULL);
+                     INSERT INTO item_state VALUES(2,0,1,1,1);
+                     INSERT INTO item_stats VALUES(2,0,0,0,0,0,0,0,0);
+                     {extra}"
+                ),
+            )
+        };
+        let cached_555 = "INSERT INTO artwork VALUES('555',300,6,0,'ab/00000000000000000000000000000000000000');";
+        let before_cached = before_with(cached_555);
+        let preserved = after_with(&format!(
+            "{cached_555}
+             INSERT INTO artwork_token VALUES(33,'555',300,6,4,0);"
+        ));
+        verify_insert(&before_cached, &preserved, &expected).unwrap();
+
+        // Dropping the cached prior cache ID fails even though the namespace
+        // still contains 555.
+        let dropped_cached = after_with(cached_555);
+        let error = verify_insert(&before_cached, &dropped_cached, &expected)
+            .err()
+            .expect("single insert dropped cached prior cache ID");
+        assert!(
+            format!("{error:#}").contains("prior album artwork registration changed"),
+            "{error:#}"
+        );
+
+        // Swapping the claimed album to another cache ID fails too.
+        let swapped = after_with(&format!(
+            "{cached_555}
+             INSERT INTO artwork VALUES('777',300,6,0,'ac/00000000000000000000000000000000000000');
+             INSERT INTO artwork_token VALUES(33,'777',300,6,4,0);"
+        ));
+        let error = verify_insert(&before_cached, &swapped, &expected)
+            .err()
+            .expect("single insert swapped claimed album cache ID");
+        assert!(
+            format!("{error:#}").contains("prior album artwork registration changed"),
+            "{error:#}"
+        );
+
+        // Dropping a shared uncached prior cache ID fails even though another
+        // phone-made album keeps 555 in the namespace.
+        let before_shared = before_with(
+            "INSERT INTO album VALUES(34,0,'Other Streamed Album',23,0,NULL);
+             INSERT INTO artwork_token VALUES(34,'555',300,6,4,0);",
+        );
+        let dropped_shared = after_with(
+            "INSERT INTO album VALUES(34,0,'Other Streamed Album',23,0,NULL);
+             INSERT INTO artwork_token VALUES(34,'555',300,6,4,0);",
+        );
+        let error = verify_insert(&before_shared, &dropped_shared, &expected)
+            .err()
+            .expect("single insert dropped shared prior cache ID");
+        assert!(
+            format!("{error:#}").contains("prior album artwork registration changed"),
+            "{error:#}"
         );
     }
 }

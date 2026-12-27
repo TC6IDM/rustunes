@@ -3152,3 +3152,82 @@ fn a_saved_plan_keeps_its_artist_ids_so_apply_needs_no_lookup() {
         f.source.apple_music_artist_ids
     );
 }
+
+#[test]
+fn first_mp3_into_empty_library_claims_phone_made_album_artist() {
+    let temp = Temp::new();
+    let root = temp.0.join("music");
+    fs::create_dir(&root).unwrap();
+    fs::copy(
+        crate::test_fixtures::workspace_root().join("tests/fixtures/tone-mp3-vbr.mp3"),
+        root.join("track.mp3"),
+    )
+    .unwrap();
+    let catalog = music_protocol::test_support::catalogue::modified_collection_catalog(
+        1,
+        "DELETE FROM item;
+         DELETE FROM item_extra;
+         DELETE FROM item_store;
+         DELETE FROM item_state;
+         DELETE FROM item_stats;
+         DELETE FROM album;
+         DELETE FROM album_artist;
+         INSERT INTO album_artist VALUES(23,0,'Format artist',NULL);
+         INSERT INTO album VALUES(33,0,'Prior Streamed Album',23,0,NULL);",
+    );
+    assert!(catalog.tracks().is_empty());
+    let h = catalog.source_hashes();
+    let (scope, id) = journal_scope_for_consumers();
+    let empty_receipt = json!({
+        "schema": "rustunes.device-audio-index",
+        "complete": true,
+        "identity": {
+            "device_identifier_sha256": hex(&id.device_identifier_sha256),
+            "library_identity_sha256": hex(&id.library_identity_sha256),
+        },
+        "catalog": {
+            "database_sha256": hex(&h.database),
+            "database_bytes": h.database_bytes,
+            "wal_sha256": h.wal.as_ref().map(hex),
+            "wal_bytes": h.wal_bytes,
+            "persisted_media_anchor": catalog.persisted_media_anchor(),
+        },
+        "track_count": 0,
+        "total_bytes": 0,
+        "alac_track_count": 0,
+        "other_track_count": 0,
+        "encoded_audio_kind": "encoded-alac-not-pcm",
+        "records": [],
+        "other_records": [],
+        "progress_sha256": hex(&[4; 32]),
+        "completed_unix_time_ns": "1",
+        "fresh_prefs_before_after_components_equal": true,
+        "atomic_snapshot_claim": false,
+        "catalog_metadata": {},
+    });
+    let index = load_for(&catalog, &empty_receipt, &id).unwrap();
+    let journal = Journal::create(&temp.0.join("journal"), &scope).unwrap();
+    let sources = inspect(&select(&root, &SelectionOptions::default()).unwrap()).unwrap();
+    let candidates =
+        crate::engine::planning::candidates::generate(&sources, &catalog, Some(&journal)).unwrap();
+    let plan = build_with_policy(
+        &sources,
+        &catalog,
+        &index,
+        &id,
+        Some(JournalEvidence {
+            journal: &journal,
+            identity: &scope,
+        }),
+        &candidates,
+        true,
+    )
+    .unwrap();
+    assert_eq!(plan.device_track_count, 0);
+    let row = &plan.sources[0];
+    assert!(
+        matches!(&row.decision, Decision::Add { path, .. } if path.ends_with(".mp3")),
+        "{}",
+        serde_json::to_string(&row.decision).unwrap()
+    );
+}

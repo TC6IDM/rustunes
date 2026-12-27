@@ -196,12 +196,7 @@ impl Catalog {
         let mut sorts = self
             .item_artists
             .values()
-            .filter(|row| {
-                row.name == name
-                    || (row.name.is_ascii()
-                        && name.is_ascii()
-                        && row.name.eq_ignore_ascii_case(name))
-            })
+            .filter(|row| super::same_ascii_name(&row.name, name))
             .filter_map(|row| row.sort_name.as_deref());
         let found = sorts.next();
         ensure!(
@@ -236,10 +231,10 @@ impl Catalog {
     /// Resolve one exact or ASCII-case-equivalent lookup; never choose among
     /// duplicate rows or infer Unicode/grouping-key equivalence.
     pub fn composer_for_label(&self, name: &str) -> Result<Option<&ComposerLookup>> {
-        let mut matches = self.composers.values().filter(|row| {
-            row.name == name
-                || (row.name.is_ascii() && name.is_ascii() && row.name.eq_ignore_ascii_case(name))
-        });
+        let mut matches = self
+            .composers
+            .values()
+            .filter(|row| super::same_ascii_name(&row.name, name));
         let found = matches.next();
         ensure!(
             matches.next().is_none(),
@@ -330,6 +325,7 @@ pub struct ArtworkInventory {
     other_source_rows: BTreeMap<i64, ArtworkRowCounts>,
     unmapped_source300_token_rows: usize,
     orphan_album_cache_ids: BTreeMap<i64, u32>,
+    unsynced_album_cache_ids: BTreeMap<i64, u32>,
 }
 
 impl ArtworkInventory {
@@ -380,6 +376,13 @@ impl ArtworkInventory {
     /// and keep these tokens (observed); the ID stays occupied.
     pub fn orphan_album_cache_ids(&self) -> &BTreeMap<i64, u32> {
         &self.orphan_album_cache_ids
+    }
+    /// Album entity pid -> cache ID of a source300 registration on an album no
+    /// sync made (`sync_id` 0). Kept apart from `album_cache_ids` while the
+    /// album has no sync identity, so a session that later claims the album
+    /// recognizes its pre-existing registration.
+    pub fn unsynced_album_cache_ids(&self) -> &BTreeMap<i64, u32> {
+        &self.unsynced_album_cache_ids
     }
 }
 
@@ -2278,6 +2281,7 @@ fn parse_artwork(
         other_source_rows: BTreeMap::new(),
         unmapped_source300_token_rows: 0,
         orphan_album_cache_ids: BTreeMap::new(),
+        unsynced_album_cache_ids: BTreeMap::new(),
     };
     let track_ids: BTreeMap<_, _> = tracks
         .iter()
@@ -2393,6 +2397,13 @@ fn parse_artwork(
             (4, 6, 0) => {
                 let entity = integer(row, "entity_pid")?;
                 if unsynced_albums.contains_key(&entity) {
+                    ensure!(
+                        inventory
+                            .unsynced_album_cache_ids
+                            .insert(entity, id)
+                            .is_none(),
+                        "duplicate source300 unsynced album artwork relationship"
+                    );
                     inventory.unmapped_source300_token_rows += 1;
                     continue;
                 }

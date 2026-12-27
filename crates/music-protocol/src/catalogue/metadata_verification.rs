@@ -111,6 +111,7 @@ pub fn verify_artwork_preserved(before: &Catalog, after: &Catalog) -> Result<()>
             && a.source300_rows().registration_rows == b.source300_rows().registration_rows
             && a.unmapped_source300_token_rows() == b.unmapped_source300_token_rows()
             && a.orphan_album_cache_ids() == b.orphan_album_cache_ids()
+            && a.unsynced_album_cache_ids() == b.unsynced_album_cache_ids()
             && other_counts(a) == other_counts(b),
         "metadata update changed projected artwork"
     );
@@ -187,5 +188,32 @@ mod tests {
         assert!(verify(&before, &after, u64::MAX, &patch).is_err());
         assert!(verify(&before, &before, u64::MAX, &patch).is_err());
         assert!(verify(&before, &after, 123, &patch).is_err());
+    }
+
+    #[test]
+    fn rejects_phone_made_album_cover_registration_changes() {
+        let base = "INSERT INTO album_artist VALUES(23,0,'Streamed Artist',NULL);
+             INSERT INTO album VALUES(33,0,'Streamed Album A',23,0,NULL);
+             INSERT INTO album VALUES(34,0,'Streamed Album B',23,0,NULL);
+             INSERT INTO artwork VALUES('555',300,6,0,'ab/00000000000000000000000000000000000000');
+             INSERT INTO artwork VALUES('556',300,6,0,'ac/00000000000000000000000000000000000000');";
+        let before = crate::test_support::catalogue::modified_collection_catalog(
+            12,
+            &format!(
+                "{base}
+                 INSERT INTO artwork_token VALUES(33,'555',300,6,4,0),(34,'556',300,6,4,0);"
+            ),
+        );
+        // Same occupied IDs, cached IDs, and registration counts, but swapped
+        // between the two phone-made albums.
+        let swapped = crate::test_support::catalogue::modified_collection_catalog(
+            12,
+            &format!(
+                "{base}
+                 INSERT INTO artwork_token VALUES(33,'556',300,6,4,0),(34,'555',300,6,4,0);"
+            ),
+        );
+        verify_artwork_preserved(&before, &before).unwrap();
+        assert!(verify_artwork_preserved(&before, &swapped).is_err());
     }
 }
