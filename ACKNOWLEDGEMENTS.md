@@ -37,7 +37,7 @@ Direct Rust dependencies of the workspace (`Cargo.toml` and `crates/*/Cargo.toml
 | plist | 1.10.1 | MIT |
 | png | 0.18.1 | MIT OR Apache-2.0 |
 | rusqlite | 0.40.2 | MIT |
-| serde | 1.0.229 | MIT OR Apache-2.0 |
+| serde | 1.0.230 | MIT OR Apache-2.0 |
 | serde_json | 1.0.151 | MIT OR Apache-2.0 |
 | sha1 | 0.10.6 | MIT OR Apache-2.0 |
 | sha2 | 0.10.9 | MIT OR Apache-2.0 |
