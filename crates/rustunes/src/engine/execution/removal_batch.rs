@@ -1433,8 +1433,7 @@ async fn guard(afc: &mut Transfer, state: &HeldState) -> Result<()> {
         .guard_around(afc, async |afc| {
             afc.require_directory(STAGING).await?;
             ensure!(
-                !afc
-                    .names(STAGING)
+                !afc.names(STAGING)
                     .await?
                     .iter()
                     .any(|name| is_staging_leftover(name)),

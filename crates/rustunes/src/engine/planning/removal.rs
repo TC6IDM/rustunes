@@ -479,9 +479,7 @@ fn track_row(track: &Track, index: &DeviceAudioIndex, binding: Option<&Binding>)
         album: track.metadata.album.clone(),
         path: track.afc_path.clone(),
         file_bytes: track.metadata.file_size,
-        codec: alac
-            .map(|_| "alac")
-            .or(other.map(|a| a.codec.format().codec_label())),
+        codec: alac.map(|_| "alac").or(other.map(|a| a.codec.label())),
         full_file_sha256: alac
             .map(|a| hex(&a.fingerprint.full_file_sha256))
             .or_else(|| other.map(|a| hex(&a.full_file_sha256))),

@@ -103,3 +103,26 @@ fn a_changed_cover_of_such_an_album_is_noticed() {
     verify_shared_album_covers(&before, &before).unwrap();
     assert!(verify_shared_album_covers(&before, &after).is_err());
 }
+
+/// CopyTrans numbers covers from 1; Apple's host and this tool from 100.
+#[test]
+fn a_cover_numbered_under_100_is_read() {
+    let catalog = modified_collection_catalog(
+        12,
+        "INSERT INTO artwork VALUES('2',300,6,0,'aa/00000000000000000000000000000000000000');
+         INSERT INTO artwork_token VALUES(31,'2',300,6,4,0);",
+    );
+    assert_eq!(catalog.artwork().album_cache_ids()[&SHARED], 2);
+    assert!(catalog.artwork().occupied_cache_ids().contains(&2));
+}
+
+#[test]
+fn a_playlists_own_cover_is_counted_and_takes_no_number() {
+    let token = "7d".repeat(32);
+    let row = |token: &str, kind: u32| {
+        format!("INSERT INTO artwork_token VALUES(81,'{token}',300,{kind},1,0);")
+    };
+    let catalog = modified_collection_catalog(12, &row(&token, 5));
+    assert_eq!(catalog.artwork().unmapped_source300_token_rows(), 1);
+    assert!(catalog.artwork().occupied_cache_ids().is_empty());
+}

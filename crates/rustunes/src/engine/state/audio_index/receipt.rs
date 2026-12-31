@@ -96,6 +96,8 @@ pub(super) enum CodecDto {
         config_sha256: String,
         audio_sha256: String,
     },
+    #[serde(rename = "unrecognised")]
+    Unrecognised {},
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -528,6 +530,7 @@ pub(crate) fn codec_json(codec: &OtherCodec) -> serde_json::Value {
             "packets":e.packets,"coded_samples":e.coded_samples,"audio_offset":e.audio_offset,
             "audio_bytes":e.audio_bytes,"config_sha256":music_protocol::media::mpeg::hex(&e.config_sha256),
             "audio_sha256":music_protocol::media::mpeg::hex(&e.audio_sha256)}),
+        OtherCodec::Unrecognised => json!({"kind":"unrecognised"}),
     }
 }
 
@@ -543,6 +546,7 @@ pub(crate) fn fingerprint_json(fingerprint: &SourceFingerprint) -> serde_json::V
 
 pub(super) fn codec(dto: CodecDto, file_bytes: u64) -> Result<OtherCodec> {
     Ok(match dto {
+        CodecDto::Unrecognised {} => OtherCodec::Unrecognised,
         CodecDto::Encoded {
             format,
             sample_rate,

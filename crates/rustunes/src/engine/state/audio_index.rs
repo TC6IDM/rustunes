@@ -772,8 +772,8 @@ async fn run_checked(
                 );
             }
             Err(alac_error) => {
-                let (file_bytes, full_file_sha256, codec) =
-                    other::read(&spool.file).with_context(|| {
+                let (file_bytes, full_file_sha256, codec) = other::read_existing(&spool.file)
+                    .with_context(|| {
                         format!("unsupported audio; ALAC inspection: {alac_error:#}")
                     })?;
                 check_control(control)?;

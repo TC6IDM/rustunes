@@ -58,10 +58,7 @@ impl Catalog {
                 Some(row) => row == id,
                 None => t.album_sync_id == album.sync_id,
             };
-            let members: Vec<_> = tracks
-                .iter()
-                .filter(|t| in_album(t))
-                .collect();
+            let members: Vec<_> = tracks.iter().filter(|t| in_album(t)).collect();
             let gone = self
                 .tracks
                 .iter()
@@ -171,7 +168,9 @@ impl Catalog {
                 }
                 continue;
             }
-            let album = albums.get(row).context("shared album artwork join absent")?;
+            let album = albums
+                .get(row)
+                .context("shared album artwork join absent")?;
             if shared_album_sync_ids.contains(&album.sync_id) {
                 shared_album_cache_ids.insert(*row, *cache);
             } else {

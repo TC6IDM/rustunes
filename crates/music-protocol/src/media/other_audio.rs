@@ -24,18 +24,39 @@ pub enum OtherCodec {
         audio_bytes: u64,
         trailing_tag_bytes: u32,
     },
+    /// A file already on the phone whose audio does not read as any of these,
+    /// such as an MP3 with stray bytes between its frames that another program
+    /// sent. Only its bytes as a whole are known. Never a source to send.
+    Unrecognised,
 }
 
 impl OtherCodec {
-    pub fn format(&self) -> crate::media::format::Format {
+    pub fn label(&self) -> &'static str {
         match self {
-            Self::Encoded(e) => e.format,
-            Self::Mpeg1Layer3 { .. } => crate::media::format::Format::Mpeg1Layer3,
+            Self::Encoded(e) => e.format.codec_label(),
+            Self::Mpeg1Layer3 { .. } => crate::media::format::Format::Mpeg1Layer3.codec_label(),
+            Self::Unrecognised => "unrecognised",
         }
     }
 }
 
 pub fn read(path: &Path) -> Result<(u64, [u8; 32], OtherCodec)> {
+    read_with(path, inspect)
+}
+
+/// As [`read`], for the copy of a file the phone already holds: one whose audio
+/// does not read is [`OtherCodec::Unrecognised`] instead of refused, or one odd
+/// file among hundreds would keep the whole library from being used.
+pub fn read_existing(path: &Path) -> Result<(u64, [u8; 32], OtherCodec)> {
+    read_with(path, |file, size| {
+        Ok(inspect(file, size).unwrap_or(OtherCodec::Unrecognised))
+    })
+}
+
+fn read_with(
+    path: &Path,
+    classify: impl FnOnce(&mut File, u64) -> Result<OtherCodec>,
+) -> Result<(u64, [u8; 32], OtherCodec)> {
     let before = fs::symlink_metadata(path)?;
     ensure!(
         before.file_type().is_file() && (1..=MAX_FILE_BYTES).contains(&before.len()),
@@ -44,7 +65,7 @@ pub fn read(path: &Path) -> Result<(u64, [u8; 32], OtherCodec)> {
     let mut file = File::open(path)?;
     let opened = file.metadata()?;
     ensure!(same(&before, &opened)?, "other audio changed before open");
-    let codec = inspect(&mut file, opened.len())?;
+    let codec = classify(&mut file, opened.len())?;
     file.seek(SeekFrom::Start(0))?;
     let mut digest = Sha256::new();
     let mut buffer = [0; 65536];
@@ -205,6 +226,23 @@ mod tests {
                     }
             );
         }
+    }
+    #[test]
+    fn an_odd_file_already_on_the_phone_is_known_by_its_bytes_alone() {
+        let path = std::env::temp_dir().join(format!("other-audio-odd-{}", std::process::id()));
+        let odd = [frames(), vec![0; 7], frames()].concat();
+        fs::write(&path, &odd).unwrap();
+        assert!(read(&path).is_err());
+        let (bytes, digest, codec) = read_existing(&path).unwrap();
+        assert_eq!(bytes, odd.len() as u64);
+        assert_eq!(digest, <[u8; 32]>::from(Sha256::digest(&odd)));
+        assert!(codec == OtherCodec::Unrecognised);
+        fs::write(&path, frames()).unwrap();
+        assert!(matches!(
+            read_existing(&path).unwrap().2,
+            OtherCodec::Mpeg1Layer3 { .. }
+        ));
+        fs::remove_file(&path).unwrap();
     }
     #[test]
     fn rejects_extension_only_random_truncated_or_mixed_frame_claims() {
