@@ -39,6 +39,7 @@ use music_protocol::media::fingerprint::{self, SourceFingerprint};
 use music_protocol::protocol::session::{self, Session};
 use music_protocol::protocol::transfer::{
     MAX_ASSET, MAX_AUDIO, MAX_BOUNDED_OPS, METADATA, SIGNATURE, Transfer, hex,
+    is_staging_leftover,
 };
 
 const CHUNK: u64 = 64 * 1024;
@@ -474,10 +475,11 @@ async fn preflight(
             )
             .await?;
             ensure!(
-                afc.names("iTunes_Control/Sync/Media")
+                !afc
+                    .names("iTunes_Control/Sync/Media")
                     .await?
                     .iter()
-                    .all(|n| n == "." || n == ".."),
+                    .any(|n| is_staging_leftover(n)),
                 "metadata namespace contains leftovers; nothing removed"
             );
             for path in [METADATA, SIGNATURE, stage] {

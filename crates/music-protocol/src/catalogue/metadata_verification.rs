@@ -112,6 +112,7 @@ pub fn verify_artwork_preserved(before: &Catalog, after: &Catalog) -> Result<()>
             && a.unmapped_source300_token_rows() == b.unmapped_source300_token_rows()
             && a.orphan_album_cache_ids() == b.orphan_album_cache_ids()
             && a.unsynced_album_cache_ids() == b.unsynced_album_cache_ids()
+            && a.shared_album_cache_ids() == b.shared_album_cache_ids()
             && other_counts(a) == other_counts(b),
         "metadata update changed projected artwork"
     );

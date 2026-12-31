@@ -47,6 +47,20 @@ pub const MAX_SESSION_OPS: usize = 32768;
 pub const METADATA: &str = "iTunes_Control/Sync/Media/Sync_00000000.plist";
 pub const SIGNATURE: &str = "iTunes_Control/Sync/Media/Sync_00000000.plist.cig";
 
+/// Whether `name`, listed in `iTunes_Control/Sync/Media`, is a file a stopped
+/// sync left there. CopyTrans also writes a second 21-byte signature beside
+/// each operation file, `Sync_NNNNNNNN.plist.cig2`. The phone takes the
+/// operation file and its `.cig` and leaves that one, so after a finished sync
+/// it lies there alone (seen on iOS 27.3.1) and later syncs work with it there.
+/// Alone it holds no operation; the operation file itself still counts.
+pub fn is_staging_leftover(name: &str) -> bool {
+    let spent_signature = name
+        .strip_prefix("Sync_")
+        .and_then(|name| name.strip_suffix(".plist.cig2"))
+        .is_some_and(|n| n.len() == 8 && n.bytes().all(|b| b.is_ascii_digit()));
+    name != "." && name != ".." && !spent_signature
+}
+
 pub type Attributes = BTreeMap<String, String>;
 enum Reply {
     Packet(AfcPacket),
@@ -2465,6 +2479,23 @@ mod tests {
         }
         assert!(!same_stat(Some(&before), None));
         assert!(!same_stat(None, Some(&after)));
+    }
+
+    #[test]
+    fn only_a_spent_second_signature_is_no_leftover() {
+        for name in [".", "..", "Sync_00000001.plist.cig2"] {
+            assert!(!is_staging_leftover(name), "{name}");
+        }
+        for name in [
+            "Sync_00000001.plist",
+            "Sync_00000001.plist.cig",
+            "Sync_0000001.plist.cig2",
+            "Sync_0000000x.plist.cig2",
+            "Other.plist.cig2",
+            "",
+        ] {
+            assert!(is_staging_leftover(name), "{name}");
+        }
     }
 
     mod bounded;

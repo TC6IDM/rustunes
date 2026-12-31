@@ -10,7 +10,10 @@ use anyhow::{Context, Result};
 use idevice::{IdeviceService, lockdown::LockdownClient, provider::IdeviceProvider};
 use music_protocol::{
     catalogue::{identity::LibraryIdentity, sqlite::LibraryState},
-    protocol::{afc::stat::Attributes, transfer::Transfer},
+    protocol::{
+        afc::stat::Attributes,
+        transfer::{Transfer, is_staging_leftover},
+    },
 };
 use serde_json::{Value, json};
 use tokio::time::{Instant, timeout_at};
@@ -193,7 +196,13 @@ impl Inspection {
         let mut reasons = Vec::new();
         match &self.prefs {
             Prefs::Valid { .. } if library_synced => {
-                let staged: Vec<String> = self.staged.iter().flatten().cloned().collect();
+                let staged: Vec<String> = self
+                    .staged
+                    .iter()
+                    .flatten()
+                    .filter(|name| is_staging_leftover(name))
+                    .cloned()
+                    .collect();
                 return Ok(match inconsistency {
                     Some(reason) => Readiness::Inconsistent {
                         initialised: own,

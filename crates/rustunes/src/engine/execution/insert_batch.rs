@@ -67,7 +67,9 @@ use music_protocol::media::artwork::{self, Cover};
 use music_protocol::media::fingerprint::{SourceFingerprint, TransferredSource};
 use music_protocol::media::metadata::Metadata;
 use music_protocol::protocol::session::{self, Session};
-use music_protocol::protocol::transfer::{MAX_AUDIO, MAX_SESSION_OPS, Transfer};
+use music_protocol::protocol::transfer::{
+    MAX_AUDIO, MAX_SESSION_OPS, Transfer, is_staging_leftover,
+};
 
 const AIRLOCK: &str = "Airlock/Media";
 const ARTWORK: &str = "Airlock/Media/Artwork";
@@ -2574,7 +2576,7 @@ async fn staged_names(
         .names(STAGING)
         .await?
         .into_iter()
-        .filter(|n| n != "." && n != "..")
+        .filter(|n| is_staging_leftover(n))
         .collect();
     let ours: BTreeMap<String, ()> = batch
         .targets

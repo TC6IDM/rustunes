@@ -510,6 +510,21 @@ fn files_an_interrupted_sync_left_make_a_synced_phone_not_ready() {
             );
         }
     }
+    // What CopyTrans leaves after a finished sync is no interrupted one.
+    let spent = "Sync_00000001.plist.cig2".to_owned();
+    inspection.staged = Some(vec![spent.clone()]);
+    assert_eq!(
+        inspection.readiness(None).unwrap(),
+        Readiness::Synced { initialised: false }
+    );
+    inspection.staged = Some(vec![pair[0].clone(), spent]);
+    assert_eq!(
+        inspection.readiness(None).unwrap(),
+        Readiness::Interrupted {
+            initialised: false,
+            staged: vec![pair[0].clone()]
+        }
+    );
     inspection.staged = Some(pair.clone());
     let readiness = inspection.readiness(Some(&record)).unwrap();
     let report = inspection.report(&readiness);

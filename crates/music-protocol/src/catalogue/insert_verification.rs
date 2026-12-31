@@ -403,6 +403,7 @@ fn verify_insert_with_policy(
             "prior album artwork registration changed"
         );
     }
+    verify_shared_album_covers(before, after)?;
     ensure!(
         before
             .artwork()
@@ -880,9 +881,11 @@ fn verify_presentation(
     }
     let prior_albums: BTreeMap<_, _> = before.albums().values().map(|a| (a.sync_id, a)).collect();
     for (id, new) in after.albums() {
-        let old = prior_albums
-            .get(&new.sync_id)
-            .copied()
+        // By row first: a shared sync id would compare two different albums.
+        let old = before
+            .albums()
+            .get(id)
+            .or_else(|| prior_albums.get(&new.sync_id).copied())
             .or_else(|| before.unsynced_albums().get(id));
         sort_kept_or_sent(
             "album",
@@ -1463,6 +1466,15 @@ fn verify_batch(
     })
 }
 
+/// Albums that share a sync id take no new track, so their covers stay.
+pub(crate) fn verify_shared_album_covers(before: &Catalog, after: &Catalog) -> Result<()> {
+    ensure!(
+        before.artwork().shared_album_cache_ids() == after.artwork().shared_album_cache_ids(),
+        "artwork registration of an album with a shared sync id changed"
+    );
+    Ok(())
+}
+
 /// Prior source-300 album cache IDs of phone-made (`sync_id` 0) albums that
 /// this insertion claimed, keyed by their newly assigned album PID.
 fn claimed_unsynced_album_cache_ids(before: &Catalog, after: &Catalog) -> BTreeMap<u64, u32> {
@@ -1509,6 +1521,7 @@ fn released_album_cache_ids(
                     .album_cache_ids()
                     .values()
                     .chain(old.unsynced_album_cache_ids().values())
+                    .chain(old.shared_album_cache_ids().values())
                     .filter(|id| *id == prior)
                     .count()
                     == 1
@@ -1614,6 +1627,7 @@ fn verify_batch_covers(
             "prior album artwork registration changed"
         );
     }
+    verify_shared_album_covers(before, after)?;
     let mut inherited = 0;
     for (album, cache) in new.album_cache_ids() {
         if old.album_cache_ids().contains_key(album)

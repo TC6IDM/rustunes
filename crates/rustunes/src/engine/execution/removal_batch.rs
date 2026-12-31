@@ -56,7 +56,9 @@ use music_protocol::catalogue::identity::{self, LibraryIdentity};
 use music_protocol::catalogue::mutation;
 use music_protocol::catalogue::removal::track_with_sync_id;
 use music_protocol::protocol::session::{self, Session, StartedOperation};
-use music_protocol::protocol::transfer::{MAX_BOUNDED_OPS, METADATA, SIGNATURE, Transfer};
+use music_protocol::protocol::transfer::{
+    MAX_BOUNDED_OPS, METADATA, SIGNATURE, Transfer, is_staging_leftover,
+};
 
 const STAGING: &str = "iTunes_Control/Sync/Media";
 const CHUNK: u64 = 64 * 1024;
@@ -1395,7 +1397,7 @@ pub(crate) async fn staged_names(
         .names(STAGING)
         .await?
         .into_iter()
-        .filter(|n| n != "." && n != "..")
+        .filter(|n| is_staging_leftover(n))
         .collect())
 }
 
@@ -1431,10 +1433,11 @@ async fn guard(afc: &mut Transfer, state: &HeldState) -> Result<()> {
         .guard_around(afc, async |afc| {
             afc.require_directory(STAGING).await?;
             ensure!(
-                afc.names(STAGING)
+                !afc
+                    .names(STAGING)
                     .await?
                     .iter()
-                    .all(|name| name == "." || name == ".."),
+                    .any(|name| is_staging_leftover(name)),
                 "the staging folder holds leftovers; nothing was removed"
             );
             for path in [METADATA, SIGNATURE] {

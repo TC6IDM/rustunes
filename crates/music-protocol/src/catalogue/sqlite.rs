@@ -74,6 +74,9 @@ pub struct Catalog {
     artists: BTreeMap<i64, Artist>,
     unsynced_albums: BTreeMap<i64, Album>,
     unsynced_artists: BTreeMap<i64, Artist>,
+    shared_album_sync_ids: BTreeSet<u64>,
+    /// Track sync id -> `album_pid`, for the tracks of those albums only.
+    shared_album_members: BTreeMap<u64, i64>,
     composers: BTreeMap<i64, ComposerLookup>,
     track_composers: BTreeMap<u64, ComposerReference>,
     title_sorts: BTreeMap<u64, Option<String>>,
@@ -164,6 +167,13 @@ impl Catalog {
     /// `artists` as `unsynced_albums` are left out of `albums`.
     pub fn unsynced_artists(&self) -> &BTreeMap<i64, Artist> {
         &self.unsynced_artists
+    }
+    /// Sync ids that more than one album holds. Another program's syncs left a
+    /// real library so (CopyTrans: 65 of 279 albums under 28 ids). Such an id
+    /// names no single album: no operation may send one, and the albums are
+    /// told apart by `album_pid`.
+    pub fn shared_album_sync_ids(&self) -> &BTreeSet<u64> {
+        &self.shared_album_sync_ids
     }
     /// Exact composer lookup labels and sort labels, including orphan rows.
     pub fn composers(&self) -> &BTreeMap<i64, ComposerLookup> {
@@ -329,6 +339,7 @@ pub struct ArtworkInventory {
     unmapped_source300_token_rows: usize,
     orphan_album_cache_ids: BTreeMap<i64, u32>,
     unsynced_album_cache_ids: BTreeMap<i64, u32>,
+    shared_album_cache_ids: BTreeMap<i64, u32>,
 }
 
 impl ArtworkInventory {
@@ -386,6 +397,11 @@ impl ArtworkInventory {
     /// recognizes its pre-existing registration.
     pub fn unsynced_album_cache_ids(&self) -> &BTreeMap<i64, u32> {
         &self.unsynced_album_cache_ids
+    }
+    /// Album entity pid -> cache ID of a source300 registration on an album
+    /// whose sync id another album holds too, left out of `album_cache_ids`.
+    pub fn shared_album_cache_ids(&self) -> &BTreeMap<i64, u32> {
+        &self.shared_album_cache_ids
     }
 }
 
@@ -1749,7 +1765,6 @@ fn parse_catalog(
     }
     let mut albums = BTreeMap::new();
     let mut unsynced_albums = BTreeMap::new();
-    let mut album_sync_ids = BTreeSet::new();
     check_control(control)?;
     let mut statement = connection.prepare(
         "SELECT album_pid,sync_id,album,sort_album,album_artist_pid,all_compilations FROM album",
@@ -1771,10 +1786,7 @@ fn parse_catalog(
             })
             .context("album artist join absent")?
             .sync_id;
-        ensure!(
-            internal_id != 0 && (sync_id == 0 || album_sync_ids.insert(sync_id)),
-            "ambiguous catalog album identity"
-        );
+        ensure!(internal_id != 0, "zero catalog album identity");
         if sync_id == 0 {
             &mut unsynced_albums
         } else {
@@ -1795,6 +1807,8 @@ fn parse_catalog(
             },
         );
     }
+    let shared_album_sync_ids = shared_sync_ids(&albums);
+    let mut shared_album_members = BTreeMap::new();
     let mut composers = BTreeMap::new();
     check_control(control)?;
     let mut statement =
@@ -1937,6 +1951,9 @@ fn parse_catalog(
             album.artist_internal_id == artist.internal_id,
             "track and album artist joins conflict"
         );
+        if shared_album_sync_ids.contains(&album.sync_id) {
+            shared_album_members.insert(sync_id, album.internal_id);
+        }
         album.live_track_count += 1;
         let is_compilation = flag(row, "is_compilation")?;
         album.has_compilation_tracks |= is_compilation;
@@ -2060,6 +2077,7 @@ fn parse_catalog(
         &albums,
         &unsynced_items,
         &unsynced_albums,
+        &shared_album_sync_ids,
         control,
     )?;
     let stats_except_recent_play = stats_preservation(connection, &seen, control)?;
@@ -2082,6 +2100,8 @@ fn parse_catalog(
         artists,
         unsynced_albums,
         unsynced_artists,
+        shared_album_sync_ids,
+        shared_album_members,
         composers,
         track_composers,
         title_sorts,
@@ -2098,6 +2118,16 @@ fn parse_catalog(
         artwork,
         item_rows,
     })
+}
+
+/// The sync ids more than one of `albums` holds.
+fn shared_sync_ids(albums: &BTreeMap<i64, Album>) -> BTreeSet<u64> {
+    let mut seen = BTreeSet::new();
+    albums
+        .values()
+        .map(|album| album.sync_id)
+        .filter(|id| !seen.insert(*id))
+        .collect()
 }
 
 fn stats_preservation(
@@ -2270,6 +2300,7 @@ fn parse_artwork(
     albums: &BTreeMap<i64, Album>,
     unsynced_items: &BTreeSet<i64>,
     unsynced_albums: &BTreeMap<i64, Album>,
+    shared_album_sync_ids: &BTreeSet<u64>,
     control: Option<&ReadControl>,
 ) -> Result<ArtworkInventory> {
     check_control(control)?;
@@ -2285,6 +2316,7 @@ fn parse_artwork(
         unmapped_source300_token_rows: 0,
         orphan_album_cache_ids: BTreeMap::new(),
         unsynced_album_cache_ids: BTreeMap::new(),
+        shared_album_cache_ids: BTreeMap::new(),
     };
     let track_ids: BTreeMap<_, _> = tracks
         .iter()
@@ -2421,6 +2453,16 @@ fn parse_artwork(
                     continue;
                 };
                 let sync_id = album.sync_id;
+                if shared_album_sync_ids.contains(&sync_id) {
+                    ensure!(
+                        inventory
+                            .shared_album_cache_ids
+                            .insert(entity, id)
+                            .is_none(),
+                        "duplicate source300 shared album artwork relationship"
+                    );
+                    continue;
+                }
                 ensure!(
                     inventory.album_cache_ids.insert(sync_id, id).is_none(),
                     "duplicate source300 album artwork relationship"
@@ -2435,6 +2477,9 @@ fn parse_artwork(
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod shared_album_tests;
 
 #[cfg(test)]
 mod current_storage_profile_tests {
