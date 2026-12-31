@@ -506,7 +506,7 @@ mod tests {
         let refused = p.plan(&s, candidates(u64::MAX)).err().unwrap().to_string();
         assert!(refused.contains("same sync number"), "{refused}");
         assert_eq!(p.planned_tracks, 0);
-        s.album = Some("A new album".into());
+        s.album = vec!["A new album".into()];
         let plan = p.plan(&s, candidates(u64::MAX)).unwrap();
         assert_eq!((plan.artist_pid(), plan.album_pid()), (2000, 9000));
 

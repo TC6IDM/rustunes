@@ -574,7 +574,8 @@ fn zero_or_duplicate_wire_ids_fail() {
         // An album with a sync id under an album artist without one.
         "UPDATE album_artist SET sync_id=0 WHERE album_artist_pid=22",
         "UPDATE db_info SET db_pid=0",
-        "UPDATE album SET sync_id=-31 WHERE album_pid=32",
+        // Two albums may share one: see `shared_album_tests`.
+        "UPDATE album SET album_pid=0 WHERE album_pid=32",
         "UPDATE album_artist SET sync_id=-21 WHERE album_artist_pid=22",
     ] {
         let fixture = Fixture::new(false);
@@ -1850,7 +1851,7 @@ fn source300_tokens_must_be_bounded_canonical_decimal_u32_text() {
         for token in [
             "",
             "0",
-            "99",
+            "099",
             "0677",
             " 677",
             "677 ",

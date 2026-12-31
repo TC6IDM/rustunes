@@ -2285,11 +2285,32 @@ fn cache_id(row: &Row<'_>) -> Result<u32> {
     let id: u32 = token
         .parse()
         .context("source300 artwork token exceeds u32")?;
+    // Apple's host counts from 100, and so do the IDs this tool gives out.
+    // CopyTrans counts from the start: a real library held 74 covers under 100,
+    // each at the path the phone derives from its token like any other.
     ensure!(
-        id >= 100 && id.to_string() == token,
-        "source300 artwork token is reserved or noncanonical"
+        id != 0 && id.to_string() == token,
+        "source300 artwork token is zero or noncanonical"
     );
     Ok(id)
+}
+
+/// Whether a source300 registration is a playlist's own cover, which has a
+/// 64-digit hexadecimal token instead of a cache ID (observed on iOS 27.3.1,
+/// `entity_type` 1, `artwork_type` 5). It takes no cache ID.
+fn playlist_cover(row: &Row<'_>) -> Result<bool> {
+    if row.get_ref("entity_type")? != ValueRef::Integer(1)
+        || row.get_ref("artwork_type")? != ValueRef::Integer(5)
+    {
+        return Ok(false);
+    }
+    let ValueRef::Text(token) = row.get_ref("artwork_token")? else {
+        return Ok(false);
+    };
+    Ok(token.len() == 64
+        && token
+            .iter()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b)))
 }
 
 /// Registrations of items and albums no sync made are counted, and their
@@ -2404,6 +2425,11 @@ fn parse_artwork(
                 .entry(source)
                 .or_default()
                 .registration_rows += 1;
+            continue;
+        }
+        if playlist_cover(row)? {
+            inventory.source300_rows.registration_rows += 1;
+            inventory.unmapped_source300_token_rows += 1;
             continue;
         }
         let id = cache_id(row)?;
