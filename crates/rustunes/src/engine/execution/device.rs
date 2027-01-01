@@ -4,6 +4,10 @@
 //! from USB. Pairing records are read, never created or repaired by this
 //! module.
 mod lock;
+#[cfg(target_os = "linux")]
+mod wifi;
+#[cfg(not(target_os = "linux"))]
+#[path = "device/no_wifi.rs"]
 mod wifi;
 
 use anyhow::{Context, Result, ensure};
@@ -18,7 +22,7 @@ use std::{
     collections::BTreeSet,
     ffi::OsString,
     future::Future,
-    net::IpAddr,
+    net::{IpAddr, Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
     pin::Pin,
     sync::{
@@ -298,13 +302,25 @@ fn valid_identifier(value: &str) -> Result<()> {
     );
     Ok(())
 }
+const APPLE_SERVICE: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 27015);
 fn socket_address(value: Option<OsString>) -> Result<UsbmuxdAddr> {
     match value {
+        // Windows' own service, from iTunes or Apple Devices, has a port on this
+        // computer where the others have a socket.
+        None if cfg!(target_os = "cygwin") => Ok(UsbmuxdAddr::TcpSocket(APPLE_SERVICE)),
         None => Ok(UsbmuxdAddr::default()),
         Some(path) => {
             let path = path
                 .to_str()
                 .context("USBMUXD_SOCKET_ADDRESS must be a UTF-8 Unix socket path")?;
+            // usbmuxd hands out pairing records, so only this computer's own.
+            if let Ok(port) = path.parse::<SocketAddr>() {
+                ensure!(
+                    port.ip().is_loopback() && port.port() != 0,
+                    "USBMUXD_SOCKET_ADDRESS must be a port of this computer, such as 127.0.0.1:27015"
+                );
+                return Ok(UsbmuxdAddr::TcpSocket(port));
+            }
             ensure!(
                 Path::new(path).is_absolute() && !path.contains('\0'),
                 "USBMUXD_SOCKET_ADDRESS must be an absolute local Unix socket path"
@@ -531,6 +547,7 @@ pub struct DeviceProvider {
 #[derive(Clone, Debug)]
 enum Route {
     Usb(UsbmuxdProvider),
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     Wifi(wifi::Phone),
 }
 impl DeviceProvider {

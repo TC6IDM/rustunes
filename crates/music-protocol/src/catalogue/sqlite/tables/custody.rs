@@ -497,7 +497,7 @@ impl Root {
         loop {
             budget.check()?;
             unsafe {
-                *libc::__errno_location() = 0;
+                *errno() = 0;
             }
             let entry = unsafe { libc::readdir(stream.0) };
             if entry.is_null() {
@@ -519,6 +519,16 @@ impl Root {
         self.check(budget)?;
         Ok(names)
     }
+}
+
+/// Where this thread's `errno` is, which each system calls something else.
+unsafe fn errno() -> *mut libc::c_int {
+    #[cfg(target_os = "linux")]
+    return unsafe { libc::__errno_location() };
+    #[cfg(target_os = "macos")]
+    return unsafe { libc::__error() };
+    #[cfg(target_os = "cygwin")]
+    return unsafe { libc::__errno() };
 }
 
 struct Leaf {

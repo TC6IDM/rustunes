@@ -92,7 +92,7 @@ pub fn prune_runs(state: &Path) -> Result<Pruned> {
         let Some(process) = name.to_str().and_then(run_process) else {
             continue;
         };
-        if entry.file_type()?.is_dir() && !Path::new(&format!("/proc/{process}")).exists() {
+        if entry.file_type()?.is_dir() && !running(process) {
             candidates.push(entry.path());
         }
     }
@@ -165,6 +165,23 @@ fn trim(directory: &Path, top: bool, removed: &mut impl FnMut(u64)) -> Result<bo
 /// Whether `name` is one `new_run` gives a run directory.
 pub(crate) fn is_run_name(name: &str) -> bool {
     run_process(name).is_some()
+}
+
+/// Whether `process`, which made something of ours, is still running.
+#[cfg(not(target_os = "macos"))]
+pub fn running(process: u32) -> bool {
+    Path::new(&format!("/proc/{process}")).exists()
+}
+/// The same without `/proc`: signal 0 is never delivered, only refused. One
+/// refused because the process is another user's is running too.
+#[cfg(target_os = "macos")]
+pub fn running(process: u32) -> bool {
+    let Ok(process) = libc::pid_t::try_from(process) else {
+        return false;
+    };
+    process > 0
+        && (unsafe { libc::kill(process, 0) } == 0
+            || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM))
 }
 
 /// The process a run's name records, when `new_run` named it.

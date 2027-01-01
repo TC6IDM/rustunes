@@ -66,7 +66,16 @@ fn ambiguous_rows_and_untrusted_socket_values_fail_locally() {
     assert!(
         matches!(socket_address(Some("/tmp/private.sock".into())).unwrap(),UsbmuxdAddr::UnixSocket(p) if p=="/tmp/private.sock")
     );
-    for s in ["relative.sock", "127.0.0.1:27015", "/tmp/a\0b"] {
+    assert!(
+        matches!(socket_address(Some("127.0.0.1:27015".into())).unwrap(), UsbmuxdAddr::TcpSocket(port) if port == APPLE_SERVICE)
+    );
+    for s in [
+        "relative.sock",
+        "192.0.2.5:27015",
+        "0.0.0.0:27015",
+        "127.0.0.1:0",
+        "/tmp/a\0b",
+    ] {
         assert!(socket_address(Some(s.into())).is_err());
     }
 }

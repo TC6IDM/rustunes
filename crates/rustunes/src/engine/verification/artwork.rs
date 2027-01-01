@@ -1444,7 +1444,7 @@ fn decode_batch(
             "-f",
             "jpeg_pipe",
             "-i",
-            "/proc/self/fd/0",
+            music_protocol::media::FFMPEG_STDIN,
             "-map",
             "0:v:0",
             "-an",
@@ -1868,6 +1868,8 @@ fn decode_jpeg_to_bound(
     cancelled: Arc<AtomicBool>,
 ) -> Result<[u8; 32]> {
     let metadata_before = held.metadata()?;
+    let mut source = held.try_clone()?;
+    source.rewind()?;
     let mut command = Command::new("ffmpeg");
     command
         .env_remove("FFREPORT")
@@ -1890,7 +1892,7 @@ fn decode_jpeg_to_bound(
             "-f",
             "jpeg_pipe",
             "-i",
-            "/proc/self/fd/0",
+            music_protocol::media::FFMPEG_STDIN,
             "-map",
             "0:v:0",
             "-an",
@@ -1910,7 +1912,7 @@ fn decode_jpeg_to_bound(
             "rawvideo",
             "pipe:1",
         ])
-        .stdin(Stdio::from(held.try_clone()?));
+        .stdin(Stdio::from(source));
     let digest = supervise(
         &mut command,
         move |output| output_hash(output, expected_rgb_bytes),
