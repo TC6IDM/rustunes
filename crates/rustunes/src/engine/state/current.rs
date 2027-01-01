@@ -727,7 +727,7 @@ async fn capture_inner_options(
     check_capture(control)?;
     if let Some(anchors) = &anchors {
         ensure!(
-            anchors.database_pid() == catalog.database_pid(),
+            anchors.may_accompany(catalog.database_pid()),
             "copied CDB and SQL catalogue identities differ"
         );
     }

@@ -39,7 +39,8 @@ pub fn build_from_copied_cdb(
 }
 
 /// The saved VoiceMemo anchor of a bounded CDB copy whose database PID is the
-/// current SQL catalogue's `database_pid`, or the qualified 1 when there is no
+/// current SQL catalogue's `database_pid` (or which CopyTrans wrote, see
+/// `AnchorState::may_accompany`), or the qualified 1 when there is no
 /// copy (see `build_from_copied_cdb`). `build` refuses any other value; a
 /// caller that binds the copy without building a request yet checks it here.
 pub fn copied_voice_memo_anchor(copied_cdb: Option<&[u8]>, database_pid: u64) -> Result<u32> {
@@ -48,7 +49,7 @@ pub fn copied_voice_memo_anchor(copied_cdb: Option<&[u8]>, database_pid: u64) ->
     };
     let saved = crate::catalogue::anchor::parse(copied_cdb)?;
     ensure!(
-        saved.database_pid() != 0 && saved.database_pid() == database_pid,
+        saved.may_accompany(database_pid),
         "saved CDB and current catalog database identities disagree"
     );
     Ok(saved.saved_voice_memo_anchor())

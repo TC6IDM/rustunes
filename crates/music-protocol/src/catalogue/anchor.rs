@@ -27,9 +27,19 @@ pub struct AnchorState {
     saved_media_anchor: u32,
     saved_voice_memo_anchor: u32,
     database_pid: u64,
+    copytrans: bool,
 }
 
 impl AnchorState {
+    /// Whether this copy may lie beside a phone library whose database PID is
+    /// `database_pid`: it names that library, or CopyTrans wrote it. CopyTrans
+    /// keeps a PID of its own in the root header (docs/10 §5.3). The phone
+    /// never reads this file, so no fact about the phone rests on that PID;
+    /// for a file of any other writer a different PID is still refused.
+    pub fn may_accompany(&self, database_pid: u64) -> bool {
+        self.database_pid != 0 && (self.database_pid == database_pid || self.copytrans)
+    }
+
     /// The dataset 11 Media hostLast value saved in this database copy.
     /// Zero is a represented value, not evidence of a missing field.
     pub fn saved_media_anchor(&self) -> u32 {
@@ -114,18 +124,19 @@ pub fn parse(input: &[u8]) -> Result<AnchorState> {
         "database section count is absent or exceeds limit"
     );
     let sections = &input[ROOT_HEADER_BYTES..];
-    let anchors = match (order.u32(input, 0x0c)?, input[0xa8]) {
-        (1, 0) => parse_sections(sections, order, count),
+    let (anchors, copytrans) = match (order.u32(input, 0x0c)?, input[0xa8]) {
+        (1, 0) => (parse_sections(sections, order, count)?, false),
         (2, 1) => {
-            let inflated = inflate_sections(sections, MAX_SECTION_BYTES)?;
-            parse_sections(&inflated, order, count)
+            let (inflated, padded) = inflate_sections(sections, MAX_SECTION_BYTES)?;
+            (parse_sections(&inflated, order, count)?, padded)
         }
         _ => bail!("unsupported database major version/compression combination"),
-    }?;
+    };
     Ok(AnchorState {
         saved_media_anchor: anchors[0],
         saved_voice_memo_anchor: anchors[2],
         database_pid: order.u64(input, 0x48)?,
+        copytrans,
     })
 }
 
@@ -180,7 +191,20 @@ fn parse_sections(input: &[u8], order: ByteOrder, count: u32) -> Result<[u32; 4]
     saved_anchors.context("saved-anchor dataset 11 is absent")
 }
 
-fn inflate_sections(input: &[u8], limit: usize) -> Result<Vec<u8>> {
+/// Whether all that follows the zlib stream in a database is the padding
+/// CopyTrans leaves: fewer than 16 bytes, each an ASCII 1, which bring the
+/// whole file to a multiple of 16. Seen after a CopyTrans sync: 8 of them in
+/// a file of 65280 bytes. `sections` is the file after its root header.
+fn copytrans_padding(sections: &[u8], stream_len: usize) -> bool {
+    sections.get(stream_len..).is_some_and(|rest| {
+        (1..16).contains(&rest.len())
+            && rest.iter().all(|byte| *byte == b'1')
+            && (ROOT_HEADER_BYTES + sections.len()).is_multiple_of(16)
+    })
+}
+
+/// The inflated sections, and whether CopyTrans' padding follows the stream.
+fn inflate_sections(input: &[u8], limit: usize) -> Result<(Vec<u8>, bool)> {
     let mut decoder = Decompress::new(true);
     let mut output = Vec::new();
     let mut chunk = [0u8; 32 * 1024];
@@ -207,11 +231,12 @@ fn inflate_sections(input: &[u8], limit: usize) -> Result<Vec<u8>> {
             .context("allocating bounded database sections")?;
         output.extend_from_slice(&chunk[..produced]);
         if status == Status::StreamEnd {
+            let padded = copytrans_padding(input, decoder.total_in() as usize);
             ensure!(
-                decoder.total_in() == input.len() as u64,
+                padded || decoder.total_in() == input.len() as u64,
                 "trailing bytes or multiple database zlib streams"
             );
-            return Ok(output);
+            return Ok((output, padded));
         }
         ensure!(
             decoder.total_in() > before_in || produced > 0,
@@ -433,7 +458,10 @@ mod tests {
     fn inflation_is_bounded_and_accepts_exact_limit() {
         let input = vec![0x41; 100_000];
         let compressed = zlib(&input);
-        assert_eq!(inflate_sections(&compressed, input.len()).unwrap(), input);
+        assert_eq!(
+            inflate_sections(&compressed, input.len()).unwrap(),
+            (input.clone(), false)
+        );
         assert!(inflate_sections(&compressed, input.len() - 1).is_err());
         assert!(inflate_sections(&compressed, 0).is_err());
     }
@@ -454,6 +482,46 @@ mod tests {
             let mut trailing = compressed.clone();
             trailing.extend(suffix);
             assert!(inflate_sections(&trailing, 1024).is_err());
+        }
+    }
+
+    /// A compressed database with `padding` after its stream, its size right.
+    fn padded(padding: &[u8]) -> Vec<u8> {
+        let order = ByteOrder::Little;
+        let mut bytes = database(&[anchor_section(17, order)], order, true);
+        bytes.extend_from_slice(padding);
+        let len = bytes.len() as u32;
+        put_u32(&mut bytes, 8, len, order);
+        bytes
+    }
+
+    #[test]
+    fn accepts_only_the_padding_copytrans_leaves() {
+        // How many bytes bring this database to a multiple of 16.
+        let missing = (16 - padded(&[]).len() % 16) % 16;
+        assert_ne!(missing, 0, "the example must need padding");
+        let parsed = parse(&padded(&vec![b'1'; missing])).unwrap();
+        assert_eq!(parsed.saved_media_anchor(), 17);
+        // The example's own PID is 0, which never names a library.
+        assert!(!parsed.may_accompany(5));
+        let with_pid = |mut bytes: Vec<u8>| {
+            bytes[0x48..0x50].copy_from_slice(&7_u64.to_le_bytes());
+            parse(&bytes).unwrap()
+        };
+        let copytrans = with_pid(padded(&vec![b'1'; missing]));
+        assert!(copytrans.may_accompany(7) && copytrans.may_accompany(5));
+        for other in [with_pid(padded(&[])), with_pid(example())] {
+            assert!(other.may_accompany(7) && !other.may_accompany(5));
+        }
+        let mut mixed = vec![b'1'; missing];
+        mixed[missing - 1] = b'2';
+        for other in [
+            vec![b'1'; missing + 16],
+            vec![b'1'; missing + 1],
+            vec![0; missing],
+            mixed,
+        ] {
+            assert!(error(&padded(&other)).contains("trailing"), "{other:?}");
         }
     }
 

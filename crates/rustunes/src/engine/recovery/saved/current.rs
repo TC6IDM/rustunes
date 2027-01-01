@@ -281,7 +281,7 @@ fn load_current_facts_checked(
     if let Some(cdb) = cdb.bytes() {
         let anchor = anchor::parse(cdb)?;
         ensure!(
-            anchor.database_pid() == catalog.database_pid()
+            anchor.may_accompany(catalog.database_pid())
                 && receipt.describes_saved_anchors(Some(&anchor)),
             "saved CDB binding differs"
         );
