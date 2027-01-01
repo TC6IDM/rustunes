@@ -42,6 +42,10 @@ pub use playlist_deletion::{
     PlaylistDeletionReceipt, deletion_not_applied, qualify_clear, qualify_deletion,
     verify_deletion, verify_deletion_later,
 };
+pub use playlist_write::{
+    PhonePlaylist, PlaylistWriteReceipt, phone_playlists, playlist_write_not_applied,
+    qualify_playlist_write, verify_playlist_write,
+};
 pub use stray_rows::{
     STRAY_TABLES, StrayChanges, StrayRows, StrayWindow, absorb_stray_rows, replace_stray_rows,
     track_with_sync_id,
@@ -1451,6 +1455,7 @@ fn decimal(value: &str, signed: bool) -> Result<i64> {
 }
 
 mod playlist_deletion;
+mod playlist_write;
 pub mod playlists;
 #[cfg(test)]
 mod single_target_tests;
