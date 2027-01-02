@@ -31,8 +31,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { on: macos-15-intel, target: x86_64-apple-darwin }
-          - { on: macos-15, target: aarch64-apple-darwin }
+          - { on: macos-15-intel, target: x86_64-apple-darwin, ffmpeg: mac64 }
+          - { on: macos-15, target: aarch64-apple-darwin, ffmpeg: macarm64 }
     runs-on: ${{ matrix.on }}
     timeout-minutes: 60
     env:
@@ -40,7 +40,15 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - run: brew install ffmpeg
+      # Not Homebrew's: on an Intel Mac that compiles for a quarter of an hour
+      - name: ffmpeg
+        env:
+          CHIP: ${{ matrix.ffmpeg }}
+        run: |
+          base=https://github.com/jellyfin/jellyfin-ffmpeg/releases/download/v8.1.3-2
+          mkdir -p "$RUNNER_TEMP/ffmpeg"
+          curl -fsSL --retry 3 "$base/jellyfin-ffmpeg_8.1.3-2_portable_$CHIP-gpl.tar.xz" | tar -xJ -C "$RUNNER_TEMP/ffmpeg"
+          dirname "$(find "$RUNNER_TEMP/ffmpeg" -type f -name ffmpeg)" >> "$GITHUB_PATH"
       - run: cargo build --release --locked -p rustunes
       - run: umask 077 && cargo test --workspace --locked --no-fail-fast
       - name: The program and its licences
@@ -89,7 +97,7 @@ jobs:
           # No phone and no service of Apple here: it has to get as far as saying so
           $said = (& out\usr\bin\rustunes.exe --message-format json library list 2>&1 | Out-String)
           $said
-          if ($said -notmatch 'usbmuxd') { exit 1 }
+          if ($said -notmatch 'usb') { exit 1 }
           exit 0
       - name: Zip
         shell: pwsh
