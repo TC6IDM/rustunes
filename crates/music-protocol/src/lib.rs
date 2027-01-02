@@ -2,7 +2,7 @@
 //! Observations and encoded operations convey no application execution authority.
 pub mod catalogue;
 #[cfg(target_os = "cygwin")]
-mod cygwin;
+pub mod cygwin;
 pub mod media;
 pub mod protocol;
 

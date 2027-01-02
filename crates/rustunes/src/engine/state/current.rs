@@ -475,7 +475,7 @@ unsafe fn rename_without_replacing(
             flags: libc::c_uint,
         ) -> libc::c_int;
     }
-    unsafe { renameat2(from, old, to, new, RENAME_NOREPLACE) }
+    music_protocol::cygwin::patiently(|| unsafe { renameat2(from, old, to, new, RENAME_NOREPLACE) })
 }
 
 struct AttemptDirectory {

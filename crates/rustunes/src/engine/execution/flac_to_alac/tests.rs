@@ -757,6 +757,10 @@ fn assert_abandoning_kills_ffmpeg(format: &str, output: Option<&mut (u64, Sha256
 }
 
 #[test]
+#[cfg_attr(
+    target_os = "cygwin",
+    ignore = "FLAC conversion is only offered on Linux, and a shell cannot become a Windows program"
+)]
 fn an_abandoned_ffmpeg_is_killed() {
     assert_abandoning_kills_ffmpeg("null", None);
     // The same while its output is read.

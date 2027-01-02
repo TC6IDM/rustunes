@@ -1,0 +1,128 @@
+# Builds and tests the program for the computers Multi-MP3 runs on. A tag
+# multi-mp3-* makes a release of it, which Multi-MP3's installers bring along.
+name: build
+on:
+  push:
+    branches: [multi-mp3, windows]
+    tags: ['multi-mp3-*']
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_PROFILE_DEV_DEBUG: 0
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: sudo apt-get update && sudo apt-get install -y ffmpeg
+      - run: umask 077 && cargo test --workspace --locked --no-fail-fast
+
+  mac:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { on: macos-15-intel, target: x86_64-apple-darwin }
+          - { on: macos-15, target: aarch64-apple-darwin }
+    runs-on: ${{ matrix.on }}
+    timeout-minutes: 60
+    env:
+      MACOSX_DEPLOYMENT_TARGET: '13.0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: brew install ffmpeg
+      - run: cargo build --release --locked -p rustunes
+      - run: umask 077 && cargo test --workspace --locked --no-fail-fast
+      - name: The program and its licences
+        run: |
+          mkdir -p out/licenses
+          cp target/release/rustunes out/
+          strip out/rustunes
+          ./cygwin/licenses.sh ${{ matrix.target }} out/licenses
+          out/rustunes --version
+          tar -czf rustunes-${{ matrix.target }}.tar.gz -C out .
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rustunes-${{ matrix.target }}
+          path: rustunes-${{ matrix.target }}.tar.gz
+          if-no-files-found: error
+
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - run: git config --global core.autocrlf false
+        shell: pwsh
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: msys2/setup-msys2@44f5200f40cc9c28b5d3fdc83540783f92d61f5e # v2.35.0
+        with:
+          msystem: MSYS
+          update: true
+          install: rust gcc git patch diffutils
+      - run: choco install ffmpeg --no-progress -y
+        shell: pwsh
+      - run: ./cygwin/prepare.sh
+      - name: The program as it is shipped
+        run: ./cygwin/package.sh out
+      - name: It runs without MSYS2, and keeps its private folder
+        shell: pwsh
+        run: |
+          $env:PATH = "$env:SystemRoot\System32"
+          $here = '/' + $env:RUNNER_TEMP.Substring(0,1).ToLower() + $env:RUNNER_TEMP.Substring(2).Replace('\','/')
+          foreach ($v in 'HOME','XDG_STATE_HOME','XDG_CACHE_HOME','XDG_CONFIG_HOME','TMPDIR') { Set-Item "env:$v" "$here/phone" }
+          New-Item -ItemType Directory "$env:RUNNER_TEMP\phone" | Out-Null
+          & out\usr\bin\rustunes.exe --version
+          if ($LASTEXITCODE) { exit 1 }
+          # No phone and no service of Apple here: it has to get as far as saying so
+          $said = (& out\usr\bin\rustunes.exe --message-format json library list 2>&1 | Out-String)
+          $said
+          if ($said -notmatch 'usbmuxd') { exit 1 }
+          exit 0
+      - name: Zip
+        shell: pwsh
+        run: Compress-Archive out\* rustunes-x86_64-windows.zip
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rustunes-x86_64-windows
+          path: rustunes-x86_64-windows.zip
+          if-no-files-found: error
+      - name: Tests
+        env:
+          MSYS: winsymlinks:sys
+          RUST_TEST_THREADS: 4
+        run: |
+          export PATH="$PATH:/c/ProgramData/chocolatey/bin" TMPDIR=/tmp
+          sed -i 's/noacl/acl/' /etc/fstab
+          umask 077
+          cargo test --workspace --locked --no-fail-fast
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/multi-mp3-')
+    needs: [linux, mac, windows]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          merge-multiple: true
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          sha256sum rustunes-* | tee SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" rustunes-* SHA256SUMS --prerelease \
+            --title "$GITHUB_REF_NAME" --notes "rustunes for Multi-MP3, built from $GITHUB_SHA"

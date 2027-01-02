@@ -12,9 +12,7 @@ use std::os::unix::process::CommandExt;
 use std::{
     fs,
     io::{self, Read},
-    os::unix::{
-        fs::{DirBuilderExt, PermissionsExt},
-    },
+    os::unix::fs::{DirBuilderExt, PermissionsExt},
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::mpsc,

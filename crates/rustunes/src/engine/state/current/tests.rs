@@ -329,6 +329,10 @@ async fn racing_empty_target_or_symlink_is_never_replaced() {
 }
 
 #[tokio::test]
+#[cfg_attr(
+    target_os = "cygwin",
+    ignore = "Windows moves no directory that has an open file in it"
+)]
 async fn parent_or_attempt_swap_cannot_redirect_writes_or_publish() {
     for parent_swap in [true, false] {
         let temp = Temp::new();

@@ -163,6 +163,10 @@ fn held_parent_reads_all_storage_modes_without_changing_inputs() {
 }
 
 #[test]
+#[cfg_attr(
+    target_os = "cygwin",
+    ignore = "Windows moves no directory that has an open file in it"
+)]
 fn renamed_parent_or_child_refuses_and_cleans_only_owned_files() {
     for rename_parent in [false, true] {
         let fixture = Fixture::new(false);

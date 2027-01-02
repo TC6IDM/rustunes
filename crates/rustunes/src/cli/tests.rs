@@ -406,6 +406,10 @@ fn wifi_finds_the_phone_first_only_for_commands_that_reach_it() {
 }
 
 #[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "phones are looked for over Wi-Fi on Linux only"
+)]
 fn without_wifi_chosen_commands_that_reach_or_list_phones_look_there_when_usb_has_none() {
     let falls_back = |args: &[&str], socket_set: bool| {
         let cli = Cli::try_parse_from([&["rustunes"], args].concat()).unwrap();

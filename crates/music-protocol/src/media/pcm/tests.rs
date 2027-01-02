@@ -194,6 +194,8 @@ fn changed_path_or_same_size_mutation_invalidates_the_held_source() {
     let file = File::open(&path).unwrap();
     let before = file.metadata().unwrap();
     let mut changed = fs::OpenOptions::new().write(true).open(&path).unwrap();
+    // Windows' clock for files moves every 15 ms or so
+    std::thread::sleep(std::time::Duration::from_millis(40));
     changed.write_all(b"changed!").unwrap();
     assert!(stable(&path, &file, &before).is_err());
 }
