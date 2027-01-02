@@ -28,7 +28,9 @@ const FILES: [&str; 3] = [
     "MediaLibrary.sqlitedb-wal",
     "MediaLibrary.sqlitedb-shm",
 ];
-const COPY_CAP: u64 = 32 * 1024 * 1024;
+/// Each file of the catalogue: what every later reader takes too. A phone with
+/// 326 songs had 26 MiB, most of it free pages.
+const COPY_CAP: u64 = music_protocol::protocol::transfer::MAX_CATALOG;
 /// The untested user_version last warned about, so that a command capturing
 /// the catalogue several times warns once.
 static WARNED_VERSION: AtomicI64 = AtomicI64::new(0);
@@ -699,7 +701,7 @@ fn selected_size(attrs: &Option<Attributes>, required: bool) -> Result<Option<u6
     let size = regular_size(attrs)?;
     ensure!(
         size <= COPY_CAP && (!required || size > 0),
-        "catalog database/WAL size unsupported (32 MiB cap per file)"
+        "catalog database/WAL size unsupported (64 MiB cap per file)"
     );
     Ok(Some(size))
 }
