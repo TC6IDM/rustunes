@@ -436,6 +436,7 @@ pub(crate) async fn run(
             dry_run: false,
             seconds: r.seconds,
             add_only: true,
+            song_covers: false,
             batch_size: r.batch_size,
             plan_options: r.plan_options,
             pinned: r.pinned,

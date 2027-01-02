@@ -1968,8 +1968,9 @@ DESIGN, CONFIRMED.
   as Kept with its cover pending.
 - The follow-up step sends only ALAC covers, so any other format's cover rides
   in its insert batch, also when its album is already on the phone; the album
-  keeps its image or takes the new one. Under `push` the album's image must
-  stay as it was: such a cover rides only when the album's permanent original
+  keeps its image or takes the new one. `push --song-covers` does the same, for
+  playlists whose songs all name the playlist as their album. Under a plain
+  `push` the album's image must stay as it was: such a cover rides only when the album's permanent original
   on the phone holds exactly its bytes, read back once per album and cover
   before the batch. Otherwise the track goes without its cover and the run
   names it. CONFIRMED: an MP3 and an AAC carrying an existing album's own

@@ -342,6 +342,9 @@ enum Command {
         /// New tracks, with their covers, per native session, as for sync.
         #[arg(long, default_value_t = DEFAULT_BATCH, value_parser = clap::value_parser!(u64).range(1..=MAX_BATCH))]
         batch_size: u64,
+        /// Each new song keeps its own cover, also when its album on the phone shows another image: the album then shows that cover. Without it such a song goes without a cover.
+        #[arg(long)]
+        song_covers: bool,
         /// Send the files in subfolders too; without it only the files directly in the directory are sent.
         #[arg(long)]
         recursive: bool,
@@ -1469,6 +1472,7 @@ async fn dispatch(
                     dry_run,
                     seconds,
                     add_only: false,
+                    song_covers: false,
                     batch_size: batch_size as usize,
                     plan_options: &plan_options,
                     pinned: None,
@@ -1500,6 +1504,7 @@ async fn dispatch(
             host_name,
             seconds,
             batch_size,
+            song_covers,
             recursive,
             include,
             exclude,
@@ -1531,6 +1536,7 @@ async fn dispatch(
                     dry_run,
                     seconds,
                     add_only: true,
+                    song_covers,
                     batch_size: batch_size as usize,
                     plan_options: &plan_options,
                     pinned: None,

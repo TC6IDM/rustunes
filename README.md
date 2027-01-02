@@ -525,6 +525,7 @@ Tracks already on the phone keep their audio and tags, and nothing is removed.
 | `--dry-run` | List what would be sent and skipped, and save the plan. Nothing is sent. |
 | `--recursive` | Send the files in subfolders too. |
 | `--include PATH`, `--exclude PATH` | Choose files within the folder. Repeatable. |
+| `--song-covers` | Each new song keeps its own cover, also when its album on the phone shows another image; the album then shows that cover. Without it such a song goes without a cover. |
 | `--batch-size N` | See [shared options](#options-shared-by-many-commands). |
 | `--snapshot DIR` | Plan from a saved snapshot; the phone's current state is still checked before anything is sent. Refused when rustunes' records must first be carried forward (run `pull`). |
 | `--seconds N` | Time limit for reading the phone's library. |
