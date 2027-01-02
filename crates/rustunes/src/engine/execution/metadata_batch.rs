@@ -194,7 +194,11 @@ pub(crate) async fn submit(
             let first = *tracks.first().context("the edit names no track")?;
             ("tracks", tracks, removal_batch::Requests::Refuse(first))
         }
-        Targets::Playlist(playlist) => ("playlists", vec![playlist], removal_batch::Requests::None),
+        Targets::Playlist(playlist) => (
+            "playlists",
+            vec![playlist],
+            removal_batch::Requests::Playlist(playlist),
+        ),
     };
     let input = serde_json::to_vec_pretty(&json!({
         "schema":"rustunes.metadata-batch-input",

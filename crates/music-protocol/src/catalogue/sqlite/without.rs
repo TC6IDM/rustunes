@@ -260,6 +260,7 @@ impl Catalog {
                 .copied()
                 .collect(),
             stray_sync_ids: self.stray_sync_ids.clone(),
+            playlist_sync_ids: self.playlist_sync_ids.clone(),
             music_folders: self.music_folders.clone(),
             tracks,
             artwork,

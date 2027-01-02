@@ -91,6 +91,7 @@ pub struct Catalog {
     /// The part of `represented_sync_ids` only `item_store` rows whose track
     /// is gone hold.
     stray_sync_ids: BTreeSet<u64>,
+    playlist_sync_ids: BTreeSet<u64>,
     music_folders: BTreeSet<String>,
     artwork: ArtworkInventory,
     item_rows: ItemRowCounts,
@@ -261,6 +262,10 @@ impl Catalog {
     /// identity may take one while the row exists.
     pub fn represented_sync_ids(&self) -> &BTreeSet<u64> {
         &self.represented_sync_ids
+    }
+    /// The nonzero sync IDs of the playlists (`container` rows).
+    pub fn playlist_sync_ids(&self) -> &BTreeSet<u64> {
+        &self.playlist_sync_ids
     }
     /// `represented_sync_ids` without those only `item_store` rows whose
     /// track is gone hold. The phone deletes such rows when it pleases (at
@@ -1858,6 +1863,8 @@ fn parse_catalog(
     // the row exists, but the phone may delete the row at any time.
     let mut represented_sync_ids = BTreeSet::from([database_pid, primary_container_pid]);
     let mut stray_sync_ids = BTreeSet::new();
+    let mut playlist_sync_ids = BTreeSet::new();
+    const PLAYLISTS: &str = "SELECT sync_id FROM container";
     for (sql, stray) in [
         (
             "SELECT sync_id FROM item_store JOIN item USING(item_pid)",
@@ -1873,7 +1880,7 @@ fn parse_catalog(
         ("SELECT sync_id FROM item_artist", false),
         ("SELECT sync_id FROM composer", false),
         ("SELECT sync_id FROM genre", false),
-        ("SELECT sync_id FROM container", false),
+        (PLAYLISTS, false),
     ] {
         check_control(control)?;
         let mut statement = connection.prepare(sql)?;
@@ -1883,6 +1890,9 @@ fn parse_catalog(
         while let Some(row) = next_row(&mut rows, control)? {
             let id = integer(row, "sync_id")? as u64;
             if id != 0 {
+                if sql == PLAYLISTS {
+                    playlist_sync_ids.insert(id);
+                }
                 if stray {
                     &mut stray_sync_ids
                 } else {
@@ -2114,6 +2124,7 @@ fn parse_catalog(
         playback_dates,
         represented_sync_ids,
         stray_sync_ids,
+        playlist_sync_ids,
         music_folders,
         artwork,
         item_rows,

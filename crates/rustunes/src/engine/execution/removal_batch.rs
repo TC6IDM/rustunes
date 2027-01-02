@@ -771,6 +771,9 @@ pub(crate) enum Requests<'a> {
     /// The session names no track (a playlist deletion); every asset request
     /// refuses but eligible foreign artwork and Genius ones.
     None,
+    /// The session makes or changes this playlist: as `None`, and the phone
+    /// may ask for its cover.
+    Playlist(u64),
 }
 
 /// Connect, guard and sign one metadata-only `operation` against the exact
@@ -828,6 +831,7 @@ pub(crate) async fn send_metadata_only<T: StartedOperation>(
                 .collect::<Vec<_>>(),
         ),
         Requests::None => Ok(ancillary.metadata_without_tracks()),
+        Requests::Playlist(playlist) => Ok(ancillary.metadata_for_playlist(playlist)),
     }
     .and_then(|policy| {
         policy.ensure_session(current.library.library_id(), before.anchor())?;
