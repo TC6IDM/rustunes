@@ -162,6 +162,20 @@ pub(crate) async fn capture_fresh(
     capture(directory, None, Absent::NONE, control).await
 }
 
+/// The same, only to read: a song whose audio never arrived, or is gone, is
+/// listed as it is. A cable pulled half way left 27 such songs, and the
+/// playlists of that phone could not be read until they were settled.
+pub(crate) async fn capture_to_read(directory: &Path, control: &Control) -> Result<Before> {
+    let absent = Absent {
+        any_unfilled: true,
+        gone: true,
+        ..Absent::NONE
+    };
+    capture(directory, None, absent, control)
+        .await
+        .map(|(_, before)| before)
+}
+
 /// Rows without audio that `absent` allows are accepted; every other track
 /// must hold its audio.
 async fn capture(

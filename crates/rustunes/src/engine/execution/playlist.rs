@@ -218,7 +218,7 @@ pub(crate) async fn list(
         let found = phone_playlists(&sql.tables)?;
         return Ok((saved.catalog, found));
     }
-    let (_, before) = removal_batch::capture_fresh(&directory.join("playlists"), control).await?;
+    let before = removal_batch::capture_to_read(&directory.join("playlists"), control).await?;
     let found = phone_playlists(&before.sql.tables)?;
     Ok((before.current.catalog, found))
 }
