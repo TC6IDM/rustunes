@@ -827,8 +827,10 @@ async fn start_track(
     .await?;
     validate_expected_original(&original, expected)?;
     let derivative = start_derivative(afc, &selected.relative_path, scale, trace, control).await?;
-    if derivative.is_none() {
-        without_rendition(&original, &mut held, scale)?;
+    if derivative.is_none() && without_rendition(&original, &mut held, scale)? {
+        tracing::warn!(
+            "a cover arrived exactly, and the phone has made no smaller image of it yet: {original_path}"
+        );
     }
     Ok(TrackRead {
         original,
@@ -1135,12 +1137,17 @@ fn empty_rendition(target: u64, edge: u16) -> Result<()> {
 /// 3x phone's, while the scale is not known: see
 /// `renditions::without_rendition_below`) therefore has none, and its
 /// original, read back exactly (`held`, whose digest `original` records), is
-/// the whole proof. Any larger cover without a qualified rendition refuses.
+/// the whole proof.
+///
+/// A larger cover can be without one too, and is told in the log: of thirty
+/// covers sent together the third had no rendition a quarter of an hour
+/// later. Refusing it left the songs, which were all there, unsettled, and
+/// nothing could be sent to that phone any more. True when one was expected.
 fn without_rendition(
     original: &PermanentFile,
     held: &mut File,
     scale: Option<Scale>,
-) -> Result<()> {
+) -> Result<bool> {
     let mut bytes = Vec::new();
     held.seek(io::SeekFrom::Start(0))?;
     held.read_to_end(&mut bytes)?;
@@ -1149,11 +1156,7 @@ fn without_rendition(
         "held original changed"
     );
     let (width, height) = music_protocol::media::jpeg::source_dimensions(&bytes)?;
-    ensure!(
-        width.max(height) < renditions::without_rendition_below(scale),
-        "no qualified permanent artwork rendition available"
-    );
-    Ok(())
+    Ok(width.max(height) >= renditions::without_rendition_below(scale))
 }
 
 /// Why no cover on a phone with renditions of both scales can be checked,
@@ -2462,7 +2465,7 @@ mod tests {
             };
             let mut held = File::open(&local).unwrap();
             assert_eq!(
-                without_rendition(&original, &mut held, scale).is_ok(),
+                !without_rendition(&original, &mut held, scale).unwrap(),
                 accepted,
                 "{width}x{height} at {scale:?}"
             );

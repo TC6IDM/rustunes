@@ -1584,6 +1584,17 @@ fn unsynced_item(row: &Row<'_>, null_flags: &BTreeSet<&str>) -> Result<i64> {
     );
     Ok(internal_id)
 }
+/// Whether a track's file is there although the phone clears its asset flag.
+/// Observed on one phone: a music folder another program made (`F94`) was
+/// registered under a negative number, and not among the phone's own music
+/// folders, which have positive ones. A song sent into it arrived whole,
+/// plays, and is marked as a file the phone may purge. Refusing it meant that
+/// nothing on that phone could be read any more. Only such a location counts:
+/// elsewhere a cleared flag still means that the audio isn't there.
+fn in_own_location(base_id: i64, path: Option<&str>, file_size: i64) -> bool {
+    base_id < 0 && path.is_some() && file_size > 0
+}
+
 /// Whether `base`/`leaf` names a file outside `iTunes_Control`, under which
 /// every file rustunes names lies: a relative path of printable ASCII whose
 /// components are plain names, the leaf a single one, and the first not
@@ -2019,7 +2030,8 @@ fn parse_catalog(
         let availability = Availability {
             is_placeholder: state_flag(row, "is_placeholder", &null_flags)?,
             is_library_added: state_flag(row, "is_library_added", &null_flags)?,
-            has_non_purgeable_asset: state_flag(row, "has_non_purgeable_asset", &null_flags)?,
+            has_non_purgeable_asset: state_flag(row, "has_non_purgeable_asset", &null_flags)?
+                || in_own_location(base_id, afc_path.as_deref(), integer(row, "file_size")?),
             is_supported_type: flag(row, "is_supported_type")?,
         };
         ensure!(
