@@ -175,9 +175,14 @@ async fn run_command(command: PlaylistCommand, engine: &crate::engine::Engine) -
             seconds,
             ..
         } => {
-            let found =
+            let (catalog, found) =
                 playlist::list(snapshot.as_deref(), &state, &engine.control(seconds)).await?;
-            let document = json!({"covers": true, "playlists": found.iter().map(|p| json!({
+            let songs: Vec<_> = catalog
+                .tracks()
+                .iter()
+                .map(|t| super::library_view::track_json(&catalog, t))
+                .collect();
+            let document = json!({"covers": true, "tracks": songs, "playlists": found.iter().map(|p| json!({
                 "playlist_id": id(p.playlist),
                 "name": p.name,
                 "songs": p.tracks.len(),

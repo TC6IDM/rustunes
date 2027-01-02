@@ -205,19 +205,22 @@ fn find<'a>(playlists: &'a [PhonePlaylist], wanted: &str) -> Result<&'a PhonePla
 }
 
 /// The `playlist list` request: from a saved snapshot, or the phone as it is.
+/// With the catalogue they came from, so the songs need no second capture.
 pub(crate) async fn list(
     saved: Option<&Path>,
     state: &Path,
     control: &Control,
-) -> Result<Vec<PhonePlaylist>> {
+) -> Result<(Catalog, Vec<PhonePlaylist>)> {
     let directory = layout::new_run(state)?;
     if let Some(path) = saved {
         let saved = snapshot::open(path)?;
         let sql = removal_batch::materialize(&saved, &directory.join("sql"), control)?;
-        return phone_playlists(&sql.tables);
+        let found = phone_playlists(&sql.tables)?;
+        return Ok((saved.catalog, found));
     }
     let (_, before) = removal_batch::capture_fresh(&directory.join("playlists"), control).await?;
-    phone_playlists(&before.sql.tables)
+    let found = phone_playlists(&before.sql.tables)?;
+    Ok((before.current.catalog, found))
 }
 
 pub struct Options<'a> {
