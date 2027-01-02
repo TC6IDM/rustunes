@@ -223,9 +223,11 @@ async fn covers_are_read_at_the_scale_one_listing_finds() {
         assert_eq!(read.unwrap(), None);
         assert_eq!(probes, probed(&both));
     }
+    // A larger one should have a rendition, and passes on its original too.
     let (phone, expected) = phone_with_cover(None, (150, 150), None);
-    let (read, _) = read_cover(phone, expected).await;
-    assert!(read.is_err());
+    let (read, probes) = read_cover(phone, expected).await;
+    assert_eq!(read.unwrap(), None);
+    assert_eq!(probes, probed(&both));
 
     // Folders of both scales refuse before any cover is probed.
     let (phone, expected) = phone_with_cover(Some(&["556x556", "371x371"]), (400, 400), Some(371));
