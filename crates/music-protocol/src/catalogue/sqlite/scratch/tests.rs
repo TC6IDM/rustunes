@@ -94,7 +94,12 @@ fn held_parent_reads_all_storage_modes_without_changing_inputs() {
         let db_before = hash_file(&fixture.database, MAX_DATABASE_BYTES).unwrap();
         let wal_before = supplied_wal.map(|path| hash_file(path, MAX_WAL_BYTES).unwrap());
         let parent = File::open(&fixture.directory.0).unwrap();
-        let held_path = PathBuf::from(format!("/proc/self/fd/{}", parent.as_raw_fd()));
+        // macOS has no path through a descriptor
+        let held_path = if cfg!(target_os = "macos") {
+            fixture.directory.0.clone()
+        } else {
+            PathBuf::from(format!("/proc/self/fd/{}", parent.as_raw_fd()))
+        };
         let policy = control();
         for mode in 0..4 {
             let read = |scratch: &Path| match mode {
@@ -166,6 +171,10 @@ fn held_parent_reads_all_storage_modes_without_changing_inputs() {
 #[cfg_attr(
     target_os = "cygwin",
     ignore = "Windows moves no directory that has an open file in it"
+)]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "macOS has no path through a held directory"
 )]
 fn renamed_parent_or_child_refuses_and_cleans_only_owned_files() {
     for rename_parent in [false, true] {

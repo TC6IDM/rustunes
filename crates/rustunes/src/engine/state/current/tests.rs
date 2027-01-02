@@ -333,6 +333,10 @@ async fn racing_empty_target_or_symlink_is_never_replaced() {
     target_os = "cygwin",
     ignore = "Windows moves no directory that has an open file in it"
 )]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "macOS has no path through a held directory: after a swap nothing is published, but where the copy went is not held"
+)]
 async fn parent_or_attempt_swap_cannot_redirect_writes_or_publish() {
     for parent_swap in [true, false] {
         let temp = Temp::new();
