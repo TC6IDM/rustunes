@@ -542,6 +542,10 @@ fn turning_on_artist_links_without_a_terminal_needs_yes() {
 }
 
 #[test]
+#[cfg_attr(
+    target_os = "cygwin",
+    ignore = "with an empty PATH the program does not find its DLL, and FLAC conversion is only offered on Linux"
+)]
 fn convert_flac_on_needs_ffmpeg_before_anything_else() {
     let home = scratch("convert-flac-ffmpeg");
     let empty = home.join("empty-path");
@@ -706,6 +710,10 @@ fn unusable_library_setting_stops_only_commands_that_use_it() {
 fn empty_snapshot(directory: &Path) {
     use std::os::unix::fs::PermissionsExt;
     std::fs::create_dir_all(directory.join("catalog")).unwrap();
+    // On Windows a new folder takes the access of the one it is in, not the umask's
+    for private in [directory, &directory.join("catalog")] {
+        std::fs::set_permissions(private, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
     let database = directory.join("catalog/MediaLibrary.sqlitedb");
     music_protocol::test_support::catalogue::copy_closed_collection_fixture(&database);
     let catalog =

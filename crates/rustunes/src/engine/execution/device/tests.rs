@@ -66,7 +66,16 @@ fn ambiguous_rows_and_untrusted_socket_values_fail_locally() {
     assert!(
         matches!(socket_address(Some("/tmp/private.sock".into())).unwrap(),UsbmuxdAddr::UnixSocket(p) if p=="/tmp/private.sock")
     );
-    for s in ["relative.sock", "127.0.0.1:27015", "/tmp/a\0b"] {
+    assert!(
+        matches!(socket_address(Some("127.0.0.1:27015".into())).unwrap(), UsbmuxdAddr::TcpSocket(port) if port == APPLE_SERVICE)
+    );
+    for s in [
+        "relative.sock",
+        "192.0.2.5:27015",
+        "0.0.0.0:27015",
+        "127.0.0.1:0",
+        "/tmp/a\0b",
+    ] {
         assert!(socket_address(Some(s.into())).is_err());
     }
 }
@@ -108,6 +117,10 @@ async fn offline_configuration_keeps_socket_validation_at_discovery_boundary() {
 }
 
 #[tokio::test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "phones are looked for over Wi-Fi on Linux only"
+)]
 async fn wifi_is_chosen_only_by_explicit_configuration() {
     scope(Config::default(), async {
         assert!(wifi_config().unwrap().is_none());
@@ -215,7 +228,8 @@ fn leave_socket_file(path: &Path) {
         fd::{AsRawFd, FromRawFd, OwnedFd},
         unix::ffi::OsStrExt,
     };
-    let socket = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
+    // Without SOCK_CLOEXEC, which macOS has not: a child that inherits it cannot listen either
+    let socket = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) };
     assert!(socket >= 0, "{}", std::io::Error::last_os_error());
     // Closes the descriptor when dropped; the socket file stays.
     let socket = unsafe { OwnedFd::from_raw_fd(socket) };
@@ -237,6 +251,10 @@ fn leave_socket_file(path: &Path) {
 }
 
 #[tokio::test]
+#[cfg_attr(
+    target_os = "cygwin",
+    ignore = "Apple's service is a port on Windows, not a socket file"
+)]
 async fn a_usbmuxd_socket_nothing_serves_says_how_to_start_it() {
     let directory = scratch("usbmuxd-stopped");
     // No socket file, and one that a stopped daemon left behind.
@@ -278,13 +296,27 @@ fn scratch(name: &str) -> Scratch {
     Scratch(directory)
 }
 
+/// Where a stand-in usbmuxd listens: a socket file, or a port where Apple's
+/// service is one (Cygwin's socket files block until the other side accepts).
+#[cfg(not(target_os = "cygwin"))]
+fn listen(directory: &Path) -> (std::os::unix::net::UnixListener, OsString) {
+    let socket = directory.join("usbmuxd");
+    let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    (listener, socket.into_os_string())
+}
+#[cfg(target_os = "cygwin")]
+fn listen(_: &Path) -> (std::net::TcpListener, OsString) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    (listener, address.into())
+}
+
 /// A stand-in usbmuxd in `directory` that answers each ListDevices with
 /// `usb` (phones over USB) and one phone over the network; with `None` it
 /// closes every connection unanswered.
 fn usbmuxd(directory: &Path, usb: Option<&[&str]>) -> OsString {
     use std::io::{Read, Write};
-    let socket = directory.join("usbmuxd");
-    let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    let (listener, socket) = listen(directory);
     let usb: Option<Vec<String>> = usb.map(|ids| ids.iter().map(|&id| id.to_owned()).collect());
     std::thread::spawn(move || {
         for stream in listener.incoming() {
@@ -330,7 +362,7 @@ fn usbmuxd(directory: &Path, usb: Option<&[&str]>) -> OsString {
             let _ = stream.write_all(&packet);
         }
     });
-    socket.into_os_string()
+    socket
 }
 
 async fn resolved(selected: Option<&str>, socket: OsString) -> Result<Config> {
@@ -363,6 +395,10 @@ async fn a_phone_on_usb_keeps_usb() {
 }
 
 #[tokio::test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "phones are looked for over Wi-Fi on Linux only"
+)]
 async fn no_phone_on_usb_looks_over_wifi_as_wifi_does() {
     let directory = scratch("none-on-usb");
     // The phone usbmuxd lists over the network is not on USB.

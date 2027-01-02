@@ -7,13 +7,12 @@
 //! conversion is sent only when both files decode to the same PCM, the ALAC's
 //! tags project as the FLAC's do, it holds the FLAC's cover and it fits the
 //! transfer cap.
+#[cfg(target_os = "linux")]
+use std::os::unix::process::CommandExt;
 use std::{
     fs,
     io::{self, Read},
-    os::unix::{
-        fs::{DirBuilderExt, PermissionsExt},
-        process::CommandExt,
-    },
+    os::unix::fs::{DirBuilderExt, PermissionsExt},
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::mpsc,
@@ -293,7 +292,7 @@ fn process(name: &str) -> Option<u32> {
 }
 
 fn running(process: u32) -> bool {
-    Path::new(&format!("/proc/{process}")).exists()
+    crate::engine::state::layout::running(process)
 }
 
 /// Whether the conversion directory `name` belongs to another process that
@@ -714,10 +713,13 @@ fn run(
     abandoned: &dyn Fn() -> bool,
 ) -> Result<()> {
     // FFmpeg dies with this thread, which waits for it, so it never outlives
-    // a killed run.
+    // a killed run. Only Linux can ask for that; elsewhere it ends with its
+    // output pipe, or when the file is done.
+    #[cfg(target_os = "linux")]
     let parent = std::process::id();
     // SAFETY: the closure runs between fork and exec and makes only
     // async-signal-safe system calls, allocating nothing.
+    #[cfg(target_os = "linux")]
     unsafe {
         command.pre_exec(move || {
             if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {

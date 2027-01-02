@@ -346,6 +346,10 @@ fn read_only_clone_isolates_wal_transition_at_sqlite_boundary() {
 }
 
 #[test]
+#[cfg_attr(
+    target_os = "cygwin",
+    ignore = "Windows moves no directory that has an open file in it"
+)]
 fn read_only_snapshot_is_pinned_and_refuses_replaced_source_or_oversize() {
     let temp = Temp::new();
     drop(Journal::create(&temp.journal(), &scope()).unwrap());

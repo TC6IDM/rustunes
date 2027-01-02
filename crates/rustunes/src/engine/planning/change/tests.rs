@@ -685,7 +685,9 @@ fn add_remove_plan_credits_additions_against_post_removal_phone_albums() {
             &engine,
         )
         .unwrap();
-        std::fs::remove_dir_all(&base).unwrap();
+        // Windows keeps a directory while the journal above has files open in it
+        let removed = std::fs::remove_dir_all(&base);
+        assert!(removed.is_ok() || cfg!(target_os = "cygwin"));
         plan
     };
 

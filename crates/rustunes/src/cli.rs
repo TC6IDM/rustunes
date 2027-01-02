@@ -1089,7 +1089,8 @@ fn reaches_phone(command: &Command) -> bool {
 /// with it rustunes keeps to USB (which also keeps tests run against a
 /// stand-in usbmuxd off this network).
 fn falls_back_to_wifi(cli: &Cli, socket_set: bool) -> bool {
-    !(cli.wifi || cli.wifi_address.is_some())
+    cfg!(target_os = "linux")
+        && !(cli.wifi || cli.wifi_address.is_some())
         && !socket_set
         && (reaches_phone(&cli.command)
             || matches!(

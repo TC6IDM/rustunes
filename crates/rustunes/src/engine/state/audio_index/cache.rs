@@ -749,6 +749,8 @@ mod tests {
         let other = Config::new(dir.clone(), Mode::Reuse);
         other.select(after, phone_key("another phone"));
         assert!(other.get(&key(&after)).is_none());
-        fs::remove_dir_all(&dir).unwrap();
+        // Windows keeps a directory while the caches above have files open in it
+        let removed = fs::remove_dir_all(&dir);
+        assert!(removed.is_ok() || cfg!(target_os = "cygwin"));
     }
 }

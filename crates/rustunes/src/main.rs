@@ -4,7 +4,19 @@
 /// the pages are only reserved, so a release build uses no more memory.
 const COMMAND_STACK_BYTES: usize = 64 * 1024 * 1024;
 
+/// macOS keeps the temporary directory under /var, which is a link to
+/// /private/var, and captures are never opened through a link.
+#[cfg(target_os = "macos")]
+fn temporary_directory_without_links() {
+    if let Ok(path) = std::env::temp_dir().canonicalize() {
+        // SAFETY: the process has only this thread yet.
+        unsafe { std::env::set_var("TMPDIR", path) };
+    }
+}
+
 fn main() -> anyhow::Result<std::process::ExitCode> {
+    #[cfg(target_os = "macos")]
+    temporary_directory_without_links();
     std::thread::Builder::new()
         .name("rustunes".into())
         .stack_size(COMMAND_STACK_BYTES)

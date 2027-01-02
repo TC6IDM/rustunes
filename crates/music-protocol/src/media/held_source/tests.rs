@@ -51,6 +51,8 @@ fn bounded_source_rejects_symlink_replacement_and_same_size_edits() {
     let source = BoundSource::open(&path, &fingerprint).unwrap();
     let mut data = fs::read(&path).unwrap();
     data[20] ^= 1;
+    // Windows' clock for files moves every 15 ms or so
+    std::thread::sleep(std::time::Duration::from_millis(40));
     fs::write(&path, &data).unwrap();
     assert!(source.check().is_err());
     assert!(BoundSource::open(&path, &fingerprint).is_err());
@@ -71,6 +73,8 @@ fn recovery_source_retention_uses_pinned_handle_and_refuses_later_edits() {
     assert_eq!(bound.read_for_retention().unwrap(), original);
     let mut changed = original.clone();
     *changed.last_mut().unwrap() ^= 1;
+    // Windows' clock for files moves every 15 ms or so
+    std::thread::sleep(std::time::Duration::from_millis(40));
     fs::write(&path, changed).unwrap();
     assert!(bound.read_for_retention().is_err());
 

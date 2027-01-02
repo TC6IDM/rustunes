@@ -179,8 +179,7 @@ impl RunJournal {
                     let Some(found) = deleted else {
                         return Ok(Self::at(journal, Resolution::Current));
                     };
-                    let tracks = pull::forget_deleted(snapshot, &current, found, &target, control)?;
-                    drop(current);
+                    let tracks = pull::forget_deleted(snapshot, current, found, &target, control)?;
                     crate::engine::observe(crate::engine::Event::DeletedOnPhone {
                         tracks,
                         journal: &target,

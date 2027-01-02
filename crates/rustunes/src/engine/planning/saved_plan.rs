@@ -184,8 +184,8 @@ fn load_with_access(
                     Candidate {
                         ids: CandidateIds {
                             track: pid(&row["track_id"])?,
-                            album: Some(pid(&row["album"]["id"])?),
-                            artist: Some(pid(&row["artist"]["id"])?),
+                            album: Some(group_pid(&row["album"])?),
+                            artist: Some(group_pid(&row["artist"])?),
                         },
                         path: row["path"]
                             .as_str()
@@ -322,6 +322,24 @@ fn strings(value: &Value) -> Result<BTreeSet<String>> {
 }
 
 pub fn pid(value: &Value) -> Result<u64> {
+    let id = any_pid(value)?;
+    ensure!(id >= 1000, "reserved track/group ID");
+    Ok(id)
+}
+
+/// An album or artist of a new track. Apple's allocator never gives out an ID
+/// below 1000, and neither do we, but other programs number what they put on
+/// the phone 1, 2, 3, and a group that is there is reused under the ID it has.
+fn group_pid(group: &Value) -> Result<u64> {
+    if group["status"] == "reused_live" {
+        let id = any_pid(&group["id"])?;
+        ensure!(id != 0, "a group on the phone cannot have the ID zero");
+        return Ok(id);
+    }
+    pid(&group["id"])
+}
+
+fn any_pid(value: &Value) -> Result<u64> {
     let text = value.as_str().context("track/group ID missing")?;
     ensure!(
         text.len() == 16
@@ -330,9 +348,7 @@ pub fn pid(value: &Value) -> Result<u64> {
                 .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
         "IDs must contain exactly 16 lowercase hexadecimal digits"
     );
-    let id = u64::from_str_radix(text, 16)?;
-    ensure!(id >= 1000, "reserved track/group ID");
-    Ok(id)
+    Ok(u64::from_str_radix(text, 16)?)
 }
 
 pub(super) fn read_stable(path: &Path) -> Result<Vec<u8>> {
@@ -427,6 +443,12 @@ mod tests {
             assert!(pid(&value).is_err());
         }
         assert_eq!(pid(&json!("ffffffffffffffff")).unwrap(), u64::MAX);
+        // CopyTrans numbers from 1: fine for a group that is there, not for a new one
+        let group = |status: &str, id: &str| group_pid(&json!({"status": status, "id": id}));
+        assert_eq!(group("reused_live", "000000000000015d").unwrap(), 349);
+        assert!(group("reused_live", "0000000000000000").is_err());
+        assert!(group("reused_live", "15d").is_err());
+        assert!(group("new_this_source", "000000000000015d").is_err());
         assert!(strings(&json!(["a", "a"])).is_err());
         assert!(strings(&json!([1])).is_err());
     }

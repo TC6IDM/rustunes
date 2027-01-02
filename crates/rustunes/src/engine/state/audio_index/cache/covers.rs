@@ -329,7 +329,9 @@ mod tests {
         assert_eq!(prune(&dir, unix_now() + 1, true).unwrap(), 2);
         assert_eq!(prune(&dir, unix_now() + 1, false).unwrap(), 2);
         assert!(!reuse.shared.warned.load(Ordering::Relaxed));
-        fs::remove_dir_all(&dir).unwrap();
+        // Windows keeps a directory while the caches above have files open in it
+        let removed = fs::remove_dir_all(&dir);
+        assert!(removed.is_ok() || cfg!(target_os = "cygwin"));
     }
 
     #[test]
