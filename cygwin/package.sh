@@ -19,11 +19,13 @@ if ldd "$out/usr/bin/rustunes.exe" | grep -i 'msys-' | grep -viE 'msys-(2\.0|gcc
 fi
 ./cygwin/licenses.sh x86_64-pc-cygwin "$out/licenses"
 cp -r /usr/share/licenses/gcc-libs "$out/licenses/"
+cp cygwin/LGPL-3.0.txt "$out/licenses/"
 cat > "$out/licenses/msys-2.0.dll.txt" <<END
 msys-2.0.dll is the Cygwin library as MSYS2 builds it, unchanged:
 $(pacman -Q msys2-runtime) (https://github.com/msys2/msys2-runtime, its source
 package is at https://repo.msys2.org/msys/sources/). It is under the GNU Lesser
-General Public License, version 3 or later, with Cygwin's linking exception:
+General Public License, version 3 or later (LGPL-3.0.txt, which adds to
+gcc-libs/COPYING3), with Cygwin's linking exception:
 https://cygwin.com/licensing.html. It may be replaced with another build of it.
 msys-gcc_s-seh-1.dll is $(pacman -Q gcc-libs), under the GPL with the GCC
 Runtime Library Exception.

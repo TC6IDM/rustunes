@@ -131,10 +131,35 @@ jobs:
           name: rustunes-x86_64-windows
           path: rustunes-x86_64-windows.zip
           if-no-files-found: error
+
+  # On its own, because it is slow there: many small databases, each written for sure
+  windows-tests:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: msys2 {0}
+    env:
+      CARGO_PROFILE_DEV_OPT_LEVEL: 1
+    steps:
+      - name: No virus scanner on this throwaway computer, it reads every file written
+        shell: pwsh
+        run: |
+          git config --global core.autocrlf false
+          Set-MpPreference -DisableRealtimeMonitoring $true -ErrorAction Continue
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: msys2/setup-msys2@44f5200f40cc9c28b5d3fdc83540783f92d61f5e # v2.35.0
+        with:
+          msystem: MSYS
+          update: true
+          install: rust gcc git patch diffutils
+      - run: choco install ffmpeg --no-progress -y
+        shell: pwsh
+      - run: ./cygwin/prepare.sh
       - name: Tests
         env:
           MSYS: winsymlinks:sys
-          RUST_TEST_THREADS: 4
+          RUST_TEST_THREADS: 10
         run: |
           export PATH="$PATH:/c/ProgramData/chocolatey/bin" TMPDIR=/tmp
           sed -i 's/noacl/acl/' /etc/fstab
@@ -145,7 +170,7 @@ jobs:
 
   release:
     if: startsWith(github.ref, 'refs/tags/multi-mp3-')
-    needs: [linux, mac, windows]
+    needs: [linux, mac, windows, windows-tests]
     runs-on: ubuntu-latest
     permissions:
       contents: write
