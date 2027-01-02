@@ -171,14 +171,17 @@ jobs:
       - run: choco install ffmpeg --no-progress -y
         shell: pwsh
       - run: ./cygwin/prepare.sh
+      # MSYS2's own folders ignore permissions, and the others do as long as it says so here. Read at the next start
+      - run: sed -i 's/noacl/acl/' /etc/fstab
       - name: Tests
         env:
           MSYS: winsymlinks:sys
-          RUST_TEST_THREADS: 10
+          RUST_TEST_THREADS: 4
         run: |
-          export PATH="$PATH:/c/ProgramData/chocolatey/bin" TMPDIR=/tmp
-          sed -i 's/noacl/acl/' /etc/fstab
           umask 077
+          export PATH="$PATH:/c/ProgramData/chocolatey/bin" TMPDIR="$(cygpath -u "$RUNNER_TEMP")/tests"
+          mkdir "$TMPDIR" && touch "$TMPDIR/a" && chmod 644 "$TMPDIR/a"
+          [ "$(stat -c %a "$TMPDIR/a")" = 644 ]
           ./cygwin/test-part.sh ${{ matrix.crate }} ${{ matrix.part }} 4
 
   release:
