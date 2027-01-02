@@ -19,6 +19,7 @@ mod replace;
 mod source_inspection;
 pub(crate) mod source_scan;
 mod source_validation;
+mod track_cover;
 use crate::engine;
 use crate::engine::execution::device;
 use crate::engine::planning::additive;
@@ -123,6 +124,8 @@ enum MetadataCommand {
         #[arg(long)]
         output: Option<PathBuf>,
     },
+    /// Give a song on the phone another cover without sending the song again, so it keeps its plays.
+    Cover(track_cover::Request),
     /// Edit a track's fields on the phone in one verified native session.
     Set {
         #[arg(value_parser = library_view::parse_id)]
@@ -921,6 +924,9 @@ fn run_state(command: &Command) -> Option<PathBuf> {
         | Command::Metadata {
             action: MetadataCommand::Set { state_dir, .. },
         } => state_dir.clone(),
+        Command::Metadata {
+            action: MetadataCommand::Cover(request),
+        } => request.state_dir.clone(),
         Command::Playlist { action } => action.state_dir().map(std::path::Path::to_path_buf),
         Command::Prune { options, .. }
         | Command::Delete { options, .. }
@@ -1059,7 +1065,7 @@ fn reaches_phone(command: &Command) -> bool {
     matches!(
         command,
         Command::Metadata {
-            action: MetadataCommand::Set { .. },
+            action: MetadataCommand::Set { .. } | MetadataCommand::Cover(_),
         } | Command::Prune { .. }
             | Command::Delete { .. }
             | Command::Clear { .. }
@@ -1701,6 +1707,13 @@ async fn dispatch(
                 yes,
             };
             if !engine.scope(metadata_set::run(request, engine)).await? {
+                return Ok(ExitCode::from(3));
+            }
+        }
+        Command::Metadata {
+            action: MetadataCommand::Cover(request),
+        } => {
+            if !engine.scope(track_cover::run(request, engine)).await? {
                 return Ok(ExitCode::from(3));
             }
         }

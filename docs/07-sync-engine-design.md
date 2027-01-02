@@ -2570,6 +2570,7 @@ see the proposal.
 | `replace_tracks` | `sync --replace-library`, `--replace-changed` | `tracks`, `sources` |
 | `apply_change_plan` | `apply` of a plan that removes tracks | `removals`, `additions`, `updates` |
 | `send_edit` | `metadata set` | `tracks` |
+| `send_cover` | `metadata cover` | `title` |
 | `send_playlist` | `playlist create`, `playlist update` | `songs`, `new` |
 | `link_artists` | `config link-artists on` | `writes_files`, `sends_to_apple`: the prompt says what is sent to Apple and that `sync` and `push` write into `.m4a` files, and asks for a backup first. Declining leaves `link_artists` unchanged (off, or `"unusable"` if the stored value cannot be read) and the command ends with outcome `declined` and exit code 0 |
 
@@ -2600,6 +2601,7 @@ command may write several reports: `sync` writes `removal`, `plan` and `sync`.
 | `artwork` | `artwork` | `result` (`unchanged`, `planned`, `verified`), `track_id`, `cache_id`, `bytes`, `message` |
 | `metadata_edit` | `metadata set` | `tracks` (`track_id`, `fields`), `operation` |
 | `metadata_set` | `metadata set` | `outcome`, `updated`, `message` |
+| `metadata_cover` | `metadata cover` | `outcome`, `cover` (the number it has on the phone), `message` |
 | `playlists` | `playlist list` | `playlists`, as `playlist list --json` prints them: `playlist_id`, `name`, `songs`, `track_ids`, `can_change`, and `reason` when it can't be |
 | `playlist_plan` | `playlist create`, `playlist update` | `playlist_id`, `new`, `name`, `name_before`, `songs_before`, `track_ids`, `added`, `taken_out` |
 | `playlist_write` | the same | `outcome`, `playlist_id`, `songs`, `message` |

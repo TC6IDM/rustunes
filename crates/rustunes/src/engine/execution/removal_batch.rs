@@ -777,6 +777,9 @@ pub(crate) enum Requests<'a> {
     Playlist(u64),
     /// The same with a cover to send when the phone asks for it.
     PlaylistCover(u64, &'a Cover),
+    /// The session gives this installed track another cover, and the phone
+    /// must ask for it. A request for its audio refuses.
+    TrackCover(u64, &'a Cover),
 }
 
 /// Connect, guard and sign one metadata-only `operation` against the exact
@@ -818,11 +821,11 @@ pub(crate) async fn send_metadata_only<T: StartedOperation>(
         )?;
         let mut operations = operation_budget(state.guard_requests(), operation.len())?;
         create_trace(send)?;
-        if let Requests::PlaylistCover(_, cover) = requests {
+        if let Requests::PlaylistCover(_, cover) | Requests::TrackCover(_, cover) = requests {
             operations += 64 + 2 * cover.bytes.len().div_ceil(CHUNK as usize);
             ensure!(
                 operations <= MAX_BOUNDED_OPS,
-                "playlist cover AFC allowance exceeds bound"
+                "cover AFC allowance exceeds bound"
             );
             durable_write(send, "cover.jpg", &cover.bytes)?;
         }
@@ -834,7 +837,9 @@ pub(crate) async fn send_metadata_only<T: StartedOperation>(
     };
     let ancillary = state.ancillary();
     let policy = match match requests {
-        Requests::Refuse(first) => ancillary.metadata(&(first as i64).to_string()),
+        Requests::Refuse(first) | Requests::TrackCover(first, _) => {
+            ancillary.metadata(&(first as i64).to_string())
+        }
         Requests::Unfilled(targets) => ancillary.metadata_unfilled(
             &targets
                 .iter()
@@ -924,6 +929,15 @@ pub(crate) async fn send_metadata_only<T: StartedOperation>(
                     tracing::warn!("the phone didn't ask for the playlist's cover");
                 }
             }
+            Requests::TrackCover(track, cover) => {
+                let asset = (track as i64).to_string();
+                session
+                    .wait_for_artwork_with_policy(&ancillary.artwork(&asset)?)
+                    .await?;
+                send_cover(&mut afc, &asset, cover).await?;
+                session.complete_artwork(&asset).await?;
+                session.wait_finished().await?;
+            }
             _ => session.wait_metadata_only_with_policy(&policy).await?,
         }
         Ok((
@@ -938,7 +952,7 @@ pub(crate) async fn send_metadata_only<T: StartedOperation>(
     Sent::Started(wire)
 }
 
-/// Put a playlist's cover where the phone fetches it from, as a song's.
+/// Put a playlist's or a track's cover where the phone fetches it from.
 async fn send_cover(afc: &mut Transfer, asset: &str, cover: &Cover) -> Result<()> {
     let stage = format!("{}/{asset}", super::native_insert::STAGING_ARTWORK);
     super::native_insert::staging_folders(afc, true).await?;
@@ -952,7 +966,7 @@ async fn send_cover(afc: &mut Transfer, asset: &str, cover: &Cover) -> Result<()
         .await?;
     ensure!(
         uploaded == cover.sha256,
-        "playlist cover upload digest differs; partial stage retained"
+        "cover upload digest differs; partial stage retained"
     );
     Ok(())
 }

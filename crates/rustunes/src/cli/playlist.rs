@@ -60,23 +60,20 @@ pub(super) enum PlaylistCommand {
     },
 }
 
-/// The picture for a playlist's cover.
-fn read_cover(path: Option<PathBuf>) -> Result<Option<Cover>> {
+/// The picture for a playlist's or a song's cover.
+pub(super) fn read_cover(path: &Path) -> Result<Cover> {
     const MOST: u64 = 8 << 20;
-    let Some(path) = path else {
-        return Ok(None);
-    };
     let context = || format!("can't use the cover {}", path.display());
-    let size = std::fs::metadata(&path).with_context(context)?.len();
+    let size = std::fs::metadata(path).with_context(context)?.len();
     ensure!(size <= MOST, "the cover {} is over 8 MB", path.display());
-    let image = std::fs::read(&path).with_context(context)?;
+    let image = std::fs::read(path).with_context(context)?;
     let cover = artwork::sent_cover(&image, artwork::MP4_CHECKSUM_HEADER).with_context(context)?;
     ensure!(
         cover.bytes.starts_with(&[0xff, 0xd8]) && cover.bytes.ends_with(&[0xff, 0xd9]),
         "the cover {} isn't a complete JPEG, PNG, GIF or BMP",
         path.display()
     );
-    Ok(Some(cover))
+    Ok(cover)
 }
 
 /// The complete list, in order.
@@ -182,7 +179,7 @@ async fn run_command(command: PlaylistCommand, engine: &crate::engine::Engine) -
                 .iter()
                 .map(|t| super::library_view::track_json(&catalog, t))
                 .collect();
-            let document = json!({"covers": true, "tracks": songs, "playlists": found.iter().map(|p| json!({
+            let document = json!({"covers": true, "song_covers": true, "tracks": songs, "playlists": found.iter().map(|p| json!({
                 "playlist_id": id(p.playlist),
                 "name": p.name,
                 "songs": p.tracks.len(),
@@ -220,7 +217,11 @@ async fn run_command(command: PlaylistCommand, engine: &crate::engine::Engine) -
                 !tracks.is_empty(),
                 "a new playlist needs songs: give --track or --tracks-from"
             );
-            (Change::Create { name, tracks }, read_cover(cover)?, session)
+            (
+                Change::Create { name, tracks },
+                cover.as_deref().map(read_cover).transpose()?,
+                session,
+            )
         }
         PlaylistCommand::Update {
             playlist,
@@ -231,7 +232,7 @@ async fn run_command(command: PlaylistCommand, engine: &crate::engine::Engine) -
             cover,
             session,
         } => {
-            let cover = read_cover(cover)?;
+            let cover = cover.as_deref().map(read_cover).transpose()?;
             let tracks = songs.read()?;
             let list = if !tracks.is_empty() {
                 ListChange::Replace(tracks)

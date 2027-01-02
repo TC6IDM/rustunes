@@ -422,7 +422,7 @@ describes each in full. The sections below cover every command and flag.
 | [Sync](#sync) | `sync`, `push`, `pull`, `init`, `config library`, `config convert-flac`, `config album-artist`, `config artist-separator` |
 | [Artist pictures](#artist-pictures) | `config link-artists`, `config store-country`, `config artist-link` |
 | [Remove tracks](#removing-tracks) | `delete`, `prune`, `clear` |
-| [Edit tracks on the phone](#editing-tracks-on-the-phone) | `metadata set`, `metadata plan`, `artwork` |
+| [Edit tracks on the phone](#editing-tracks-on-the-phone) | `metadata set`, `metadata cover`, `metadata plan`, `artwork` |
 | [Playlists](#playlists) | `playlist list`, `playlist create`, `playlist update` |
 | [Look at the phone](#looking-at-the-phone) | `device list`, `device info`, `library list`, `library show`, `library stats`, `catalog` |
 | [Check and recover](#checking-and-recovering) | `snapshot`, `verify`, `status`, `resume` |
@@ -745,6 +745,18 @@ All three take these options:
 
 Usually it is simpler to retag your file and run `sync`, which sends the
 change. These commands edit a track rustunes sent or adopted directly.
+
+#### `rustunes metadata cover ID --cover FILE`
+
+Give a song on the phone another cover (JPEG, PNG, GIF or BMP, at most 8 MB)
+without sending the song again, so it keeps its plays:
+
+```bash
+rustunes metadata cover 0123456789abcdef --cover new.jpg
+```
+
+It works for a song in any format. `--dry-run`, `--yes`, `--journal`,
+`--state-dir`, `--host-name` and `--seconds` work as in `metadata set`.
 
 #### `rustunes metadata set ID [FIELDS]`
 
