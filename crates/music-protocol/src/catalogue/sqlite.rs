@@ -74,6 +74,9 @@ pub struct Catalog {
     artists: BTreeMap<i64, Artist>,
     unsynced_albums: BTreeMap<i64, Album>,
     unsynced_artists: BTreeMap<i64, Artist>,
+    shared_album_sync_ids: BTreeSet<u64>,
+    /// Track sync id -> `album_pid`, for the tracks of those albums only.
+    shared_album_members: BTreeMap<u64, i64>,
     composers: BTreeMap<i64, ComposerLookup>,
     track_composers: BTreeMap<u64, ComposerReference>,
     title_sorts: BTreeMap<u64, Option<String>>,
@@ -88,6 +91,7 @@ pub struct Catalog {
     /// The part of `represented_sync_ids` only `item_store` rows whose track
     /// is gone hold.
     stray_sync_ids: BTreeSet<u64>,
+    playlist_sync_ids: BTreeSet<u64>,
     music_folders: BTreeSet<String>,
     artwork: ArtworkInventory,
     item_rows: ItemRowCounts,
@@ -164,6 +168,13 @@ impl Catalog {
     /// `artists` as `unsynced_albums` are left out of `albums`.
     pub fn unsynced_artists(&self) -> &BTreeMap<i64, Artist> {
         &self.unsynced_artists
+    }
+    /// Sync ids that more than one album holds. Another program's syncs left a
+    /// real library so (CopyTrans: 65 of 279 albums under 28 ids). Such an id
+    /// names no single album: no operation may send one, and the albums are
+    /// told apart by `album_pid`.
+    pub fn shared_album_sync_ids(&self) -> &BTreeSet<u64> {
+        &self.shared_album_sync_ids
     }
     /// Exact composer lookup labels and sort labels, including orphan rows.
     pub fn composers(&self) -> &BTreeMap<i64, ComposerLookup> {
@@ -252,6 +263,10 @@ impl Catalog {
     pub fn represented_sync_ids(&self) -> &BTreeSet<u64> {
         &self.represented_sync_ids
     }
+    /// The nonzero sync IDs of the playlists (`container` rows).
+    pub fn playlist_sync_ids(&self) -> &BTreeSet<u64> {
+        &self.playlist_sync_ids
+    }
     /// `represented_sync_ids` without those only `item_store` rows whose
     /// track is gone hold. The phone deletes such rows when it pleases (at
     /// the end of a session that transfers files, and in its sanitize), so a
@@ -329,6 +344,7 @@ pub struct ArtworkInventory {
     unmapped_source300_token_rows: usize,
     orphan_album_cache_ids: BTreeMap<i64, u32>,
     unsynced_album_cache_ids: BTreeMap<i64, u32>,
+    shared_album_cache_ids: BTreeMap<i64, u32>,
 }
 
 impl ArtworkInventory {
@@ -386,6 +402,11 @@ impl ArtworkInventory {
     /// recognizes its pre-existing registration.
     pub fn unsynced_album_cache_ids(&self) -> &BTreeMap<i64, u32> {
         &self.unsynced_album_cache_ids
+    }
+    /// Album entity pid -> cache ID of a source300 registration on an album
+    /// whose sync id another album holds too, left out of `album_cache_ids`.
+    pub fn shared_album_cache_ids(&self) -> &BTreeMap<i64, u32> {
+        &self.shared_album_cache_ids
     }
 }
 
@@ -562,13 +583,13 @@ pub fn read_snapshot_current_with_control(
         "Current SQLite OS page size exceeds storage profile"
     );
     ensure!(
-        fs::metadata(database)?.len() <= 32 * 1024 * 1024,
-        "Current catalogue database exceeds 32MiB"
+        fs::metadata(database)?.len() <= MAX_DATABASE_BYTES,
+        "Current catalogue database exceeds 64MiB"
     );
     if let Some(wal) = wal {
         ensure!(
-            fs::metadata(wal)?.len() <= 32 * 1024 * 1024,
-            "Current catalogue WAL exceeds 32MiB"
+            fs::metadata(wal)?.len() <= MAX_DATABASE_BYTES,
+            "Current catalogue WAL exceeds 64MiB"
         );
     }
     read_snapshot_checked_options(
@@ -603,7 +624,7 @@ enum SnapshotStorage {
 impl SnapshotStorage {
     fn input_limits(self) -> (u64, u64) {
         match self {
-            Self::Current => (32 * 1024 * 1024, 32 * 1024 * 1024),
+            Self::Current => (MAX_DATABASE_BYTES, MAX_DATABASE_BYTES),
             Self::Legacy | Self::MemoryTemp => (MAX_DATABASE_BYTES, MAX_WAL_BYTES),
         }
     }
@@ -1563,6 +1584,17 @@ fn unsynced_item(row: &Row<'_>, null_flags: &BTreeSet<&str>) -> Result<i64> {
     );
     Ok(internal_id)
 }
+/// Whether a track's file is there although the phone clears its asset flag.
+/// Observed on one phone: a music folder another program made (`F94`) was
+/// registered under a negative number, and not among the phone's own music
+/// folders, which have positive ones. A song sent into it arrived whole,
+/// plays, and is marked as a file the phone may purge. Refusing it meant that
+/// nothing on that phone could be read any more. Only such a location counts:
+/// elsewhere a cleared flag still means that the audio isn't there.
+fn in_own_location(base_id: i64, path: Option<&str>, file_size: i64) -> bool {
+    base_id < 0 && path.is_some() && file_size > 0
+}
+
 /// Whether `base`/`leaf` names a file outside `iTunes_Control`, under which
 /// every file rustunes names lies: a relative path of printable ASCII whose
 /// components are plain names, the leaf a single one, and the first not
@@ -1749,7 +1781,6 @@ fn parse_catalog(
     }
     let mut albums = BTreeMap::new();
     let mut unsynced_albums = BTreeMap::new();
-    let mut album_sync_ids = BTreeSet::new();
     check_control(control)?;
     let mut statement = connection.prepare(
         "SELECT album_pid,sync_id,album,sort_album,album_artist_pid,all_compilations FROM album",
@@ -1771,10 +1802,7 @@ fn parse_catalog(
             })
             .context("album artist join absent")?
             .sync_id;
-        ensure!(
-            internal_id != 0 && (sync_id == 0 || album_sync_ids.insert(sync_id)),
-            "ambiguous catalog album identity"
-        );
+        ensure!(internal_id != 0, "zero catalog album identity");
         if sync_id == 0 {
             &mut unsynced_albums
         } else {
@@ -1795,6 +1823,8 @@ fn parse_catalog(
             },
         );
     }
+    let shared_album_sync_ids = shared_sync_ids(&albums);
+    let mut shared_album_members = BTreeMap::new();
     let mut composers = BTreeMap::new();
     check_control(control)?;
     let mut statement =
@@ -1844,6 +1874,8 @@ fn parse_catalog(
     // the row exists, but the phone may delete the row at any time.
     let mut represented_sync_ids = BTreeSet::from([database_pid, primary_container_pid]);
     let mut stray_sync_ids = BTreeSet::new();
+    let mut playlist_sync_ids = BTreeSet::new();
+    const PLAYLISTS: &str = "SELECT sync_id FROM container";
     for (sql, stray) in [
         (
             "SELECT sync_id FROM item_store JOIN item USING(item_pid)",
@@ -1859,7 +1891,7 @@ fn parse_catalog(
         ("SELECT sync_id FROM item_artist", false),
         ("SELECT sync_id FROM composer", false),
         ("SELECT sync_id FROM genre", false),
-        ("SELECT sync_id FROM container", false),
+        (PLAYLISTS, false),
     ] {
         check_control(control)?;
         let mut statement = connection.prepare(sql)?;
@@ -1869,6 +1901,9 @@ fn parse_catalog(
         while let Some(row) = next_row(&mut rows, control)? {
             let id = integer(row, "sync_id")? as u64;
             if id != 0 {
+                if sql == PLAYLISTS {
+                    playlist_sync_ids.insert(id);
+                }
                 if stray {
                     &mut stray_sync_ids
                 } else {
@@ -1937,6 +1972,9 @@ fn parse_catalog(
             album.artist_internal_id == artist.internal_id,
             "track and album artist joins conflict"
         );
+        if shared_album_sync_ids.contains(&album.sync_id) {
+            shared_album_members.insert(sync_id, album.internal_id);
+        }
         album.live_track_count += 1;
         let is_compilation = flag(row, "is_compilation")?;
         album.has_compilation_tracks |= is_compilation;
@@ -1992,7 +2030,8 @@ fn parse_catalog(
         let availability = Availability {
             is_placeholder: state_flag(row, "is_placeholder", &null_flags)?,
             is_library_added: state_flag(row, "is_library_added", &null_flags)?,
-            has_non_purgeable_asset: state_flag(row, "has_non_purgeable_asset", &null_flags)?,
+            has_non_purgeable_asset: state_flag(row, "has_non_purgeable_asset", &null_flags)?
+                || in_own_location(base_id, afc_path.as_deref(), integer(row, "file_size")?),
             is_supported_type: flag(row, "is_supported_type")?,
         };
         ensure!(
@@ -2060,6 +2099,7 @@ fn parse_catalog(
         &albums,
         &unsynced_items,
         &unsynced_albums,
+        &shared_album_sync_ids,
         control,
     )?;
     let stats_except_recent_play = stats_preservation(connection, &seen, control)?;
@@ -2082,6 +2122,8 @@ fn parse_catalog(
         artists,
         unsynced_albums,
         unsynced_artists,
+        shared_album_sync_ids,
+        shared_album_members,
         composers,
         track_composers,
         title_sorts,
@@ -2094,10 +2136,21 @@ fn parse_catalog(
         playback_dates,
         represented_sync_ids,
         stray_sync_ids,
+        playlist_sync_ids,
         music_folders,
         artwork,
         item_rows,
     })
+}
+
+/// The sync ids more than one of `albums` holds.
+fn shared_sync_ids(albums: &BTreeMap<i64, Album>) -> BTreeSet<u64> {
+    let mut seen = BTreeSet::new();
+    albums
+        .values()
+        .map(|album| album.sync_id)
+        .filter(|id| !seen.insert(*id))
+        .collect()
 }
 
 fn stats_preservation(
@@ -2255,11 +2308,32 @@ fn cache_id(row: &Row<'_>) -> Result<u32> {
     let id: u32 = token
         .parse()
         .context("source300 artwork token exceeds u32")?;
+    // Apple's host counts from 100, and so do the IDs this tool gives out.
+    // CopyTrans counts from the start: a real library held 74 covers under 100,
+    // each at the path the phone derives from its token like any other.
     ensure!(
-        id >= 100 && id.to_string() == token,
-        "source300 artwork token is reserved or noncanonical"
+        id != 0 && id.to_string() == token,
+        "source300 artwork token is zero or noncanonical"
     );
     Ok(id)
+}
+
+/// Whether a source300 registration is a playlist's own cover, which has a
+/// 64-digit hexadecimal token instead of a cache ID (observed on iOS 27.3.1,
+/// `entity_type` 1, `artwork_type` 5). It takes no cache ID.
+fn playlist_cover(row: &Row<'_>) -> Result<bool> {
+    if row.get_ref("entity_type")? != ValueRef::Integer(1)
+        || row.get_ref("artwork_type")? != ValueRef::Integer(5)
+    {
+        return Ok(false);
+    }
+    let ValueRef::Text(token) = row.get_ref("artwork_token")? else {
+        return Ok(false);
+    };
+    Ok(token.len() == 64
+        && token
+            .iter()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b)))
 }
 
 /// Registrations of items and albums no sync made are counted, and their
@@ -2270,6 +2344,7 @@ fn parse_artwork(
     albums: &BTreeMap<i64, Album>,
     unsynced_items: &BTreeSet<i64>,
     unsynced_albums: &BTreeMap<i64, Album>,
+    shared_album_sync_ids: &BTreeSet<u64>,
     control: Option<&ReadControl>,
 ) -> Result<ArtworkInventory> {
     check_control(control)?;
@@ -2285,6 +2360,7 @@ fn parse_artwork(
         unmapped_source300_token_rows: 0,
         orphan_album_cache_ids: BTreeMap::new(),
         unsynced_album_cache_ids: BTreeMap::new(),
+        shared_album_cache_ids: BTreeMap::new(),
     };
     let track_ids: BTreeMap<_, _> = tracks
         .iter()
@@ -2374,6 +2450,11 @@ fn parse_artwork(
                 .registration_rows += 1;
             continue;
         }
+        if playlist_cover(row)? {
+            inventory.source300_rows.registration_rows += 1;
+            inventory.unmapped_source300_token_rows += 1;
+            continue;
+        }
         let id = cache_id(row)?;
         inventory.source300_rows.registration_rows += 1;
         inventory.occupied_cache_ids.insert(id);
@@ -2421,6 +2502,16 @@ fn parse_artwork(
                     continue;
                 };
                 let sync_id = album.sync_id;
+                if shared_album_sync_ids.contains(&sync_id) {
+                    ensure!(
+                        inventory
+                            .shared_album_cache_ids
+                            .insert(entity, id)
+                            .is_none(),
+                        "duplicate source300 shared album artwork relationship"
+                    );
+                    continue;
+                }
                 ensure!(
                     inventory.album_cache_ids.insert(sync_id, id).is_none(),
                     "duplicate source300 album artwork relationship"
@@ -2435,6 +2526,9 @@ fn parse_artwork(
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod shared_album_tests;
 
 #[cfg(test)]
 mod current_storage_profile_tests {

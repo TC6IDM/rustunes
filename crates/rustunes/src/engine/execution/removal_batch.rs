@@ -55,8 +55,11 @@ use crate::{
 use music_protocol::catalogue::identity::{self, LibraryIdentity};
 use music_protocol::catalogue::mutation;
 use music_protocol::catalogue::removal::track_with_sync_id;
+use music_protocol::media::artwork::Cover;
 use music_protocol::protocol::session::{self, Session, StartedOperation};
-use music_protocol::protocol::transfer::{MAX_BOUNDED_OPS, METADATA, SIGNATURE, Transfer};
+use music_protocol::protocol::transfer::{
+    MAX_BOUNDED_OPS, METADATA, SIGNATURE, Transfer, is_staging_leftover,
+};
 
 const STAGING: &str = "iTunes_Control/Sync/Media";
 const CHUNK: u64 = 64 * 1024;
@@ -157,6 +160,20 @@ pub(crate) async fn capture_fresh(
     control: &Control,
 ) -> Result<(Identity, Before)> {
     capture(directory, None, Absent::NONE, control).await
+}
+
+/// The same, only to read: a song whose audio never arrived, or is gone, is
+/// listed as it is. A cable pulled half way left 27 such songs, and the
+/// playlists of that phone could not be read until they were settled.
+pub(crate) async fn capture_to_read(directory: &Path, control: &Control) -> Result<Before> {
+    let absent = Absent {
+        any_unfilled: true,
+        gone: true,
+        ..Absent::NONE
+    };
+    capture(directory, None, absent, control)
+        .await
+        .map(|(_, before)| before)
 }
 
 /// Rows without audio that `absent` allows are accepted; every other track
@@ -769,6 +786,14 @@ pub(crate) enum Requests<'a> {
     /// The session names no track (a playlist deletion); every asset request
     /// refuses but eligible foreign artwork and Genius ones.
     None,
+    /// The session makes or changes this playlist: as `None`, and the phone
+    /// may ask for its cover.
+    Playlist(u64),
+    /// The same with a cover to send when the phone asks for it.
+    PlaylistCover(u64, &'a Cover),
+    /// The session gives this installed track another cover, and the phone
+    /// must ask for it. A request for its audio refuses.
+    TrackCover(u64, &'a Cover),
 }
 
 /// Connect, guard and sign one metadata-only `operation` against the exact
@@ -808,8 +833,16 @@ pub(crate) async fn send_metadata_only<T: StartedOperation>(
             current.library.library_id(),
             before.anchor(),
         )?;
-        let operations = operation_budget(state.guard_requests(), operation.len())?;
+        let mut operations = operation_budget(state.guard_requests(), operation.len())?;
         create_trace(send)?;
+        if let Requests::PlaylistCover(_, cover) | Requests::TrackCover(_, cover) = requests {
+            operations += 64 + 2 * cover.bytes.len().div_ceil(CHUNK as usize);
+            ensure!(
+                operations <= MAX_BOUNDED_OPS,
+                "cover AFC allowance exceeds bound"
+            );
+            durable_write(send, "cover.jpg", &cover.bytes)?;
+        }
         Ok((state, session, operations))
     })();
     let (state, session_prepared, operations) = match prepared {
@@ -818,7 +851,9 @@ pub(crate) async fn send_metadata_only<T: StartedOperation>(
     };
     let ancillary = state.ancillary();
     let policy = match match requests {
-        Requests::Refuse(first) => ancillary.metadata(&(first as i64).to_string()),
+        Requests::Refuse(first) | Requests::TrackCover(first, _) => {
+            ancillary.metadata(&(first as i64).to_string())
+        }
         Requests::Unfilled(targets) => ancillary.metadata_unfilled(
             &targets
                 .iter()
@@ -826,6 +861,9 @@ pub(crate) async fn send_metadata_only<T: StartedOperation>(
                 .collect::<Vec<_>>(),
         ),
         Requests::None => Ok(ancillary.metadata_without_tracks()),
+        Requests::Playlist(playlist) | Requests::PlaylistCover(playlist, _) => {
+            Ok(ancillary.metadata_for_playlist(playlist))
+        }
     }
     .and_then(|policy| {
         policy.ensure_session(current.library.library_id(), before.anchor())?;
@@ -894,7 +932,28 @@ pub(crate) async fn send_metadata_only<T: StartedOperation>(
         session.stage_metadata(&mut afc, &started).await?;
         control.check()?;
         session.finish_metadata().await?;
-        session.wait_metadata_only_with_policy(&policy).await?;
+        match requests {
+            Requests::PlaylistCover(playlist, cover) => {
+                let asset = (playlist as i64).to_string();
+                if session.wait_playlist_cover(&policy, &asset).await? {
+                    send_cover(&mut afc, &asset, cover).await?;
+                    session.complete_artwork(&asset).await?;
+                    session.wait_finished().await?;
+                } else {
+                    tracing::warn!("the phone didn't ask for the playlist's cover");
+                }
+            }
+            Requests::TrackCover(track, cover) => {
+                let asset = (track as i64).to_string();
+                session
+                    .wait_for_artwork_with_policy(&ancillary.artwork(&asset)?)
+                    .await?;
+                send_cover(&mut afc, &asset, cover).await?;
+                session.complete_artwork(&asset).await?;
+                session.wait_finished().await?;
+            }
+            _ => session.wait_metadata_only_with_policy(&policy).await?,
+        }
         Ok((
             ready,
             session.terminal_receipt_sha256()?,
@@ -905,6 +964,25 @@ pub(crate) async fn send_metadata_only<T: StartedOperation>(
     drop(session);
     drop(afc);
     Sent::Started(wire)
+}
+
+/// Put a playlist's or a track's cover where the phone fetches it from.
+async fn send_cover(afc: &mut Transfer, asset: &str, cover: &Cover) -> Result<()> {
+    let stage = format!("{}/{asset}", super::native_insert::STAGING_ARTWORK);
+    super::native_insert::staging_folders(afc, true).await?;
+    afc.require_absent(&stage).await?;
+    let uploaded = afc
+        .write_new(
+            &stage,
+            &mut std::io::Cursor::new(&cover.bytes),
+            cover.bytes.len() as u64,
+        )
+        .await?;
+    ensure!(
+        uploaded == cover.sha256,
+        "cover upload digest differs; partial stage retained"
+    );
+    Ok(())
 }
 
 /// Remove `tracks` in order, at most `batch_size` per session. Each batch is
@@ -1395,7 +1473,7 @@ pub(crate) async fn staged_names(
         .names(STAGING)
         .await?
         .into_iter()
-        .filter(|n| n != "." && n != "..")
+        .filter(|n| is_staging_leftover(n))
         .collect())
 }
 
@@ -1431,10 +1509,10 @@ async fn guard(afc: &mut Transfer, state: &HeldState) -> Result<()> {
         .guard_around(afc, async |afc| {
             afc.require_directory(STAGING).await?;
             ensure!(
-                afc.names(STAGING)
+                !afc.names(STAGING)
                     .await?
                     .iter()
-                    .all(|name| name == "." || name == ".."),
+                    .any(|name| is_staging_leftover(name)),
                 "the staging folder holds leftovers; nothing was removed"
             );
             for path in [METADATA, SIGNATURE] {

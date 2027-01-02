@@ -37,6 +37,10 @@ pub struct Options<'a> {
     pub dry_run: bool,
     pub seconds: u64,
     pub add_only: bool,
+    /// Under `add_only`, send each new song's cover even when its album on
+    /// the phone shows another image; the album then takes it (`push
+    /// --song-covers`).
+    pub song_covers: bool,
     /// Operations per native session: each new track and each removed track
     /// is one. At 1 each track has a session of its own, and an MP3 only a
     /// batch can send goes in an insert batch of its own.
@@ -758,7 +762,9 @@ async fn run_pass(
             let preserve_album = match &row.decision {
                 // Its album shows no cover to preserve.
                 _ if matches!(row.artwork, ArtworkDecision::AlbumCoverMissing { .. }) => None,
-                Decision::Add { album, .. } if options.add_only && coordination.is_none() => {
+                Decision::Add { album, .. }
+                    if keeps_album_images(&options, coordination.is_some()) =>
+                {
                     let id = u64::from_str_radix(&album.id, 16)?;
                     protected_albums.contains(&id).then_some(id)
                 }
@@ -797,7 +803,7 @@ async fn run_pass(
     }
     let mut batched_covers = 0;
     if let Some(batched) = batched.as_mut() {
-        let keep_album_image = options.add_only && coordination.is_none();
+        let keep_album_image = keeps_album_images(&options, coordination.is_some());
         for member in &mut batched.members {
             match batch_cover(
                 protected_albums.contains(&member.album),
@@ -970,6 +976,12 @@ async fn run_pass(
 /// would refuse, and each cover and edit session checks what it changes.
 fn whole_library_checked(pass: Pass, additions: usize) -> bool {
     pass == Pass::Sync || additions > 0
+}
+
+/// Whether an album on the phone keeps its image when this sync adds songs to
+/// it. Not for a replacement, nor when each song is to have its own cover.
+fn keeps_album_images(options: &Options<'_>, replacement: bool) -> bool {
+    options.add_only && !options.song_covers && !replacement
 }
 
 /// Where a batch member's cover goes.
@@ -1782,6 +1794,7 @@ mod tests {
                         dry_run: true,
                         seconds: 5,
                         add_only: false,
+                        song_covers: false,
                         batch_size: 1,
                         plan_options: &Default::default(),
                         pinned: None,

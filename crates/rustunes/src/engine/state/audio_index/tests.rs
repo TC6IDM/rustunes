@@ -732,13 +732,12 @@ async fn malformed_initial_evidence_io_cancellation_and_deadline_are_not_retryab
 }
 
 #[tokio::test]
-async fn missing_changed_truncated_unsupported_or_unclosed_audio_never_completes() {
+async fn missing_changed_truncated_or_unclosed_audio_never_completes() {
     for scenario in [
         Scenario::MissingAudio,
         Scenario::ChangedAudio,
         Scenario::Eof,
         Scenario::BadClose,
-        Scenario::UnsupportedAudio,
     ] {
         let parent = Spool::new(&std::env::temp_dir()).unwrap();
         let cancelled = Arc::new(AtomicBool::new(false));
@@ -748,14 +747,9 @@ async fn missing_changed_truncated_unsupported_or_unclosed_audio_never_completes
         };
         let (afc, server) = endpoint(scenario, cancelled.clone());
         let mut completed = 0;
-        let bytes = if matches!(scenario, Scenario::UnsupportedAudio) {
-            7
-        } else {
-            AUDIO.len() as u64
-        };
         let result = run(
             afc,
-            plan(bytes),
+            plan(AUDIO.len() as u64),
             identity(),
             binding(),
             &parent.directory,
@@ -773,6 +767,38 @@ async fn missing_changed_truncated_unsupported_or_unclosed_audio_never_completes
         assert_eq!(fs::read_dir(&parent.directory).unwrap().count(), 0);
         server.await.unwrap();
     }
+}
+
+/// One odd file that another program sent must not keep the library from use.
+#[tokio::test]
+async fn audio_that_does_not_read_is_indexed_by_its_bytes() {
+    let parent = Spool::new(&std::env::temp_dir()).unwrap();
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let control = ReadControl {
+        deadline: Instant::now() + Duration::from_secs(3),
+        cancelled: &cancelled,
+    };
+    let (afc, server) = endpoint(Scenario::UnsupportedAudio, cancelled.clone());
+    let index = run(
+        afc,
+        plan(7),
+        identity(),
+        binding(),
+        &parent.directory,
+        &control,
+        &mut |_| Ok(()),
+    )
+    .await
+    .unwrap();
+    assert!(index.tracks().is_empty());
+    let audio = &index.other_audio()[&1];
+    assert!(audio.codec == OtherCodec::Unrecognised);
+    assert_eq!(audio.file_bytes, 7);
+    let stored = serde_json::to_string(&codec_json(&audio.codec)).unwrap();
+    let read = receipt::codec(serde_json::from_str(&stored).unwrap(), 7).unwrap();
+    assert!(read == OtherCodec::Unrecognised);
+    assert_eq!(fs::read_dir(&parent.directory).unwrap().count(), 0);
+    server.await.unwrap();
 }
 
 #[tokio::test]

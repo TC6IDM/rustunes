@@ -187,6 +187,27 @@ pub fn verify_independent_representative_after_listening(
     )
 }
 
+/// The transition of an update whose session ended before the picture was
+/// over: the track names the new cache ID, no image came, and all the rest is
+/// as the other checks want it. Sending the cover again mends it.
+pub fn verify_without_image(
+    before: &Catalog,
+    after: &Catalog,
+    target_sync_id: u64,
+    cache_id: u32,
+    listening: Option<Listening<'_>>,
+) -> Result<()> {
+    check_views(
+        &View::from(before),
+        &View::from(after),
+        target_sync_id,
+        cache_id,
+        false,
+        listening,
+    )
+    .map(|_| ())
+}
+
 fn verify_policy(
     before: &Catalog,
     after: &Catalog,
@@ -212,6 +233,7 @@ fn verify_policy(
         &View::from(after),
         target_sync_id,
         cache_id,
+        true,
         listening,
     )?;
     Ok(VerifiedArtwork {
@@ -329,7 +351,7 @@ fn verify_views(
     target: u64,
     cache: u32,
 ) -> Result<(u64, Vec<RecentPlayCountReset>, Vec<RecentSkipCountReset>)> {
-    let (album, resets, skip_resets, _) = check_views(before, after, target, cache, None)?;
+    let (album, resets, skip_resets, _) = check_views(before, after, target, cache, true, None)?;
     Ok((album, resets, skip_resets))
 }
 
@@ -338,6 +360,7 @@ fn check_views(
     after: &View<'_>,
     target: u64,
     cache: u32,
+    image: bool,
     listening: Option<Listening<'_>>,
 ) -> Result<Verified> {
     ensure!(
@@ -389,6 +412,7 @@ fn check_views(
         &old,
         target,
         cache,
+        image,
         resets,
         skip_resets,
         listened,
@@ -518,6 +542,7 @@ fn rest_of_views(
     old: &BTreeMap<u64, &Track>,
     target: u64,
     cache: u32,
+    image: bool,
     resets: Vec<RecentPlayCountReset>,
     skip_resets: Vec<RecentSkipCountReset>,
     listened: Vec<ListenedTrack>,
@@ -590,13 +615,15 @@ fn rest_of_views(
         "artwork namespace lost a prior ID or gained an unexpected ID"
     );
     let mut expected_cached = before.cached.clone();
-    expected_cached.insert(cache);
+    if image {
+        expected_cached.insert(cache);
+    }
     ensure!(
         *after.cached == expected_cached,
         "cached SQL artwork IDs differ from the one new cache object"
     );
     ensure!(
-        after.cached_objects.len() == before.cached_objects.len() + 1,
+        after.cached_objects.len() == before.cached_objects.len() + usize::from(image),
         "artwork cached-object row count differs from one new object"
     );
     for (key, old) in before.cached_objects {
@@ -604,6 +631,9 @@ fn rest_of_views(
             after.cached_objects.get(key) == Some(old),
             "pre-existing cached artwork row changed or disappeared"
         );
+    }
+    if !image {
+        return Ok((target.album_sync_id, resets, skip_resets, listened));
     }
     let added = after
         .cached_objects
@@ -721,6 +751,23 @@ mod tests {
         after.cached = &updated_ids;
         after.occupied = &fixture.occupied;
         assert!(verify_views(&before, &after, u64::MAX, 100).is_err());
+    }
+
+    #[test]
+    fn a_cover_whose_image_never_came_is_told_from_one_that_arrived() {
+        let fixture = Fixture::new();
+        let (before, mut after) = fixture.views();
+        let without = |after: &View<'_>| check_views(&before, after, u64::MAX, 100, false, None);
+        assert!(without(&after).is_err());
+        let (no_ids, no_objects) = (BTreeSet::new(), BTreeMap::new());
+        after.cached = &no_ids;
+        after.cached_objects = &no_objects;
+        assert!(without(&after).is_ok());
+        assert!(verify_views(&before, &after, u64::MAX, 100).is_err());
+        // The track has to name the new cover all the same.
+        let no_art = BTreeMap::new();
+        after.track_art = &no_art;
+        assert!(without(&after).is_err());
     }
 
     #[test]

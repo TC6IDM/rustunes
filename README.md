@@ -422,7 +422,8 @@ describes each in full. The sections below cover every command and flag.
 | [Sync](#sync) | `sync`, `push`, `pull`, `init`, `config library`, `config convert-flac`, `config album-artist`, `config artist-separator` |
 | [Artist pictures](#artist-pictures) | `config link-artists`, `config store-country`, `config artist-link` |
 | [Remove tracks](#removing-tracks) | `delete`, `prune`, `clear` |
-| [Edit tracks on the phone](#editing-tracks-on-the-phone) | `metadata set`, `metadata plan`, `artwork` |
+| [Edit tracks on the phone](#editing-tracks-on-the-phone) | `metadata set`, `metadata cover`, `metadata plan`, `artwork` |
+| [Playlists](#playlists) | `playlist list`, `playlist create`, `playlist update` |
 | [Look at the phone](#looking-at-the-phone) | `device list`, `device info`, `library list`, `library show`, `library stats`, `catalog` |
 | [Check and recover](#checking-and-recovering) | `snapshot`, `verify`, `status`, `resume` |
 | [Look at local files](#looking-at-local-files) | `inspect`, `validate`, `scan` |
@@ -524,6 +525,7 @@ Tracks already on the phone keep their audio and tags, and nothing is removed.
 | `--dry-run` | List what would be sent and skipped, and save the plan. Nothing is sent. |
 | `--recursive` | Send the files in subfolders too. |
 | `--include PATH`, `--exclude PATH` | Choose files within the folder. Repeatable. |
+| `--song-covers` | Each new song keeps its own cover, also when its album on the phone shows another image; the album then shows that cover. Without it such a song goes without a cover. |
 | `--batch-size N` | See [shared options](#options-shared-by-many-commands). |
 | `--snapshot DIR` | Plan from a saved snapshot; the phone's current state is still checked before anything is sent. Refused when rustunes' records must first be carried forward (run `pull`). |
 | `--seconds N` | Time limit for reading the phone's library. |
@@ -744,6 +746,18 @@ All three take these options:
 Usually it is simpler to retag your file and run `sync`, which sends the
 change. These commands edit a track rustunes sent or adopted directly.
 
+#### `rustunes metadata cover ID --cover FILE`
+
+Give a song on the phone another cover (JPEG, PNG, GIF or BMP, at most 8 MB)
+without sending the song again, so it keeps its plays:
+
+```bash
+rustunes metadata cover 0123456789abcdef --cover new.jpg
+```
+
+It works for a song in any format. `--dry-run`, `--yes`, `--journal`,
+`--state-dir`, `--host-name` and `--seconds` work as in `metadata set`.
+
 #### `rustunes metadata set ID [FIELDS]`
 
 Change one or more fields of a track in one verified session:
@@ -784,6 +798,42 @@ track is found by the file's audio and must be one rustunes already verified.
 A cover the track already has is not sent again, unless its album shows none.
 `--dry-run` reports what it would change without writing; `--host-name NAME`
 as for `sync`.
+
+### Playlists
+
+```bash
+rustunes playlist list
+rustunes playlist create 'Road trip' --tracks-from songs.txt
+rustunes playlist update 'Road trip' --add 0123456789abcdef
+```
+
+`create` makes a playlist of songs that are on the phone already, in the order
+given. `update` changes one that a computer put there. Each is one verified
+session: the playlist is read back and compared, order included, and nothing
+else on the phone may have changed. A song taken out of a playlist stays on the
+phone. Songs are named by the track ID that `library list` prints, a playlist
+by its ID from `playlist list` or by its name when only one has it.
+
+Not changed: playlists made on the iPhone, smart playlists, folders, and a
+playlist holding a song twice. An empty list is refused; `delete` and `prune`
+remove playlists. With iCloud Music Library on, the phone ignores playlists
+sent by a computer, and the command says so.
+
+The phone is known to take an `update` from another program (CopyTrans Manager), but
+rustunes has not sent one to a phone yet. Try it on a playlist you can spare
+first.
+
+| Option | What it does |
+| --- | --- |
+| `--track ID` | A song of the complete list; repeat in the playlist's order. |
+| `--tracks-from FILE` | The complete list from a file, one ID a line. |
+| `--add ID`, `--remove ID` | `update` only: put a song at the end, or take one out; repeat for more. |
+| `--rename NAME` | `update` only: give the playlist this name. |
+| `--dry-run` | Show the change without sending it. |
+| `--snapshot DIR` | Read a saved snapshot instead of the phone; with `--dry-run`, or for `list`. |
+| `--json` | `list` only: as JSON, with the songs of each playlist. |
+| `--yes` | Send without asking. |
+| `--journal DIR`, `--state-dir DIR`, `--host-name NAME`, `--seconds N` | See [shared options](#options-shared-by-many-commands). |
 
 ### Looking at the phone
 

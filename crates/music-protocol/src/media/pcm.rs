@@ -1,7 +1,7 @@
 //! Optional decoded equality evidence for an already validated ALAC profile.
 //!
 //! No matching, ownership, allocation, or phone operation is implied.
-//! Linux `/proc/self/fd/0` gives FFmpeg the same opened, seekable, read-only file
+//! Linux `/proc/self/fd/0`, and FFmpeg's own `fd:` elsewhere, gives FFmpeg the same opened, seekable, read-only file
 //! that was inspected and hashed. The caller supplies validated container timing;
 //! this module rechecks it and the profile on that handle before decoding.
 
@@ -103,15 +103,21 @@ pub fn read(path: &Path, expected: &Timing) -> Result<DecodedFingerprint> {
             "-err_detect",
             "explode",
             "-protocol_whitelist",
-            "file,pipe",
+            "file,pipe,fd",
             "-threads",
             "1",
             "-c:a",
             "alac",
             "-f",
             "mov",
-            "-i",
-            "/proc/self/fd/0",
+        ])
+        // The MP4 reader jumps back and forth, which a pipe can't.
+        .args(if cfg!(target_os = "linux") {
+            &["-i", "/proc/self/fd/0"][..]
+        } else {
+            &["-fd", "0", "-i", "fd:"][..]
+        })
+        .args([
             "-map",
             "0:a:0",
             "-vn",

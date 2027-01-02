@@ -16,7 +16,6 @@ clap_complete.workspace = true
 idevice.workspace = true
 libc.workspace = true
 lofty.workspace = true
-mdns-sd.workspace = true
 plist.workspace = true
 rusqlite.workspace = true
 serde.workspace = true
@@ -26,6 +25,11 @@ tokio = { workspace = true, features = ["sync"] }
 tracing.workspace = true
 tracing-subscriber.workspace = true
 ureq.workspace = true
+
+# Finding a phone over Wi-Fi. The other systems reach it through Apple's own
+# service, which handles Wi-Fi itself.
+[target.'cfg(target_os = "linux")'.dependencies]
+mdns-sd.workspace = true
 
 [dev-dependencies]
 # Offline test fixtures only; the production dependency leaves them off.

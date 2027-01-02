@@ -1311,7 +1311,7 @@ fn mp3_row(
             track_id: pid(audio.sync_id),
             wire_id: wire(audio.sync_id),
             path: audio.afc_path.clone(),
-            codec: audio.codec.format().codec_label(),
+            codec: audio.codec.label(),
             encoded_audio_equal: true,
             full_container_equal: true,
             match_basis: Some("full_file_equality_with_mpeg_layout"),
@@ -1980,7 +1980,7 @@ fn existing_match(
         ("alac", audio.fingerprint.full_file_sha256)
     } else {
         let audio = &index.other_audio()[&track.sync_id];
-        (audio.codec.format().codec_label(), audio.full_file_sha256)
+        (audio.codec.label(), audio.full_file_sha256)
     };
     let ownership = if journal.binding(track.sync_id, index).is_some() {
         "inserted_by_us"

@@ -123,6 +123,8 @@ struct Album {
     artist_internal_id: Option<i64>,
     compilation_group: bool,
     has_compilation_tracks: bool,
+    /// Another album holds `pid` too, so sending it would name both.
+    shares_pid: bool,
     pending: bool,
 }
 
@@ -177,6 +179,7 @@ impl Planner {
                     compilation_group: a.all_compilations || a.has_compilation_tracks,
                     has_compilation_tracks: a.has_compilation_tracks
                         || a.live_track_count == 0 && a.all_compilations,
+                    shares_pid: catalog.shared_album_sync_ids().contains(&a.sync_id),
                     pending: false,
                 })
                 .collect(),
@@ -291,6 +294,12 @@ impl Planner {
         if let Some(&idx) = matching_albums.first() {
             let found = &self.albums[idx];
             ensure!(
+                !found.shares_pid,
+                "the phone's album {:?} has the same sync number as another album, as another \
+                 program's syncs can leave it, so no track can be added to it",
+                found.name
+            );
+            ensure!(
                 !found.compilation_group || scalar.album_artist.is_some(),
                 "compilation or mixed album reuse requires explicit album artist"
             );
@@ -365,6 +374,7 @@ impl Planner {
                     artist_internal_id,
                     compilation_group: scalar.compilation == Some(true),
                     has_compilation_tracks: scalar.compilation == Some(true),
+                    shares_pid: false,
                     pending: true,
                 });
             }
@@ -472,6 +482,7 @@ mod tests {
                 artist_internal_id: None,
                 compilation_group: false,
                 has_compilation_tracks: false,
+                shares_pid: false,
                 pending: false,
             }],
             planned_tracks: 0,
@@ -483,6 +494,39 @@ mod tests {
             album: Some(9000),
             artist: Some(8000),
         }
+    }
+
+    /// CopyTrans leaves albums with one sync number between them.
+    #[test]
+    fn an_album_whose_sync_number_another_holds_takes_no_track() {
+        let mut p = planner();
+        p.albums[0].shares_pid = true;
+        let mut s = source();
+        s.artist = vec!["First artist".into()];
+        let refused = p.plan(&s, candidates(u64::MAX)).err().unwrap().to_string();
+        assert!(refused.contains("same sync number"), "{refused}");
+        assert_eq!(p.planned_tracks, 0);
+        s.album = vec!["A new album".into()];
+        let plan = p.plan(&s, candidates(u64::MAX)).unwrap();
+        assert_eq!((plan.artist_pid(), plan.album_pid()), (2000, 9000));
+
+        let catalog = music_protocol::test_support::catalogue::modified_collection_catalog(
+            12,
+            "INSERT INTO album VALUES(33,-31,'Another Album',21,0,NULL);",
+        );
+        let shares: Vec<_> = Planner::new(&catalog, &BTreeSet::new())
+            .albums
+            .iter()
+            .map(|a| (a.name.clone(), a.shares_pid))
+            .collect();
+        assert_eq!(
+            shares,
+            [
+                ("Synthetic Album".into(), true),
+                ("Orphan Album".into(), false),
+                ("Another Album".into(), true)
+            ]
+        );
     }
 
     #[test]

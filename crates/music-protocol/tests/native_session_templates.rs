@@ -173,6 +173,37 @@ mod qualified_factory {
         }
     }
 
+    /// CopyTrans keeps a database PID of its own in the copy it leaves. Its
+    /// padding tells it apart; the VoiceMemo anchor is qualified as ever.
+    #[test]
+    fn a_copytrans_cdb_may_name_another_library() {
+        use std::io::Write;
+        let catalog = catalogue_fixture::collection_catalog(13);
+        let id = identity(1, 2);
+        let compressed = |voice: u32, pad: u8| {
+            let plain = cdb(1234, voice);
+            let mut encoder =
+                flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+            encoder.write_all(&plain[244..]).unwrap();
+            let mut bytes = [&plain[..244], &encoder.finish().unwrap()[..]].concat();
+            let whole = bytes.len().next_multiple_of(16);
+            assert_ne!(whole, bytes.len(), "the example must need padding");
+            if pad != 0 {
+                bytes.resize(whole, pad);
+            }
+            let total = bytes.len() as u32;
+            bytes[8..12].copy_from_slice(&total.to_le_bytes());
+            bytes[12..16].copy_from_slice(&2_u32.to_le_bytes());
+            bytes[0xa8] = 1;
+            templates::build_from_copied_cdb(Some(&bytes), &catalog, &id, "host")
+        };
+        let without = templates::build_from_copied_cdb(None, &catalog, &id, "host").unwrap();
+        assert_eq!(compressed(1, b'1').unwrap().request, without.request);
+        assert!(compressed(2, b'1').is_err());
+        assert!(compressed(1, b'2').is_err());
+        assert!(compressed(1, 0).is_err());
+    }
+
     /// A phone `rustunes init` prepared has no iTunesCDB: the request is the
     /// same one a copied CDB with the qualified VoiceMemo anchor gives.
     #[test]

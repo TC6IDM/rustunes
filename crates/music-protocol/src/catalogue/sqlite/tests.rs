@@ -574,7 +574,8 @@ fn zero_or_duplicate_wire_ids_fail() {
         // An album with a sync id under an album artist without one.
         "UPDATE album_artist SET sync_id=0 WHERE album_artist_pid=22",
         "UPDATE db_info SET db_pid=0",
-        "UPDATE album SET sync_id=-31 WHERE album_pid=32",
+        // Two albums may share one: see `shared_album_tests`.
+        "UPDATE album SET album_pid=0 WHERE album_pid=32",
         "UPDATE album_artist SET sync_id=-21 WHERE album_artist_pid=22",
     ] {
         let fixture = Fixture::new(false);
@@ -1072,6 +1073,26 @@ fn an_entry_the_phone_added_with_a_file_it_could_name_or_shared_groups_refuses()
         fixture.connection.execute_batch(&sql).unwrap();
         let error = format!("{:#}", fixture.read(false).err().expect(&sql));
         assert!(error.contains(message), "{sql}: {error}");
+    }
+}
+
+/// A song in a folder that the phone registered under a negative number is
+/// marked purgeable and there all the same; in any other folder the flag still
+/// means that the audio isn't there.
+#[test]
+fn a_song_in_a_folder_of_the_phones_own_numbering_is_there() {
+    for (id, there) in [(-5_000_000_000_i64, true), (200, false)] {
+        let fixture = Fixture::new(false);
+        let sql = format!(
+            "UPDATE item_state SET has_non_purgeable_asset=0 WHERE item_pid=1;
+            INSERT INTO base_location(base_location_id,path) VALUES({id},'iTunes_Control/Music/F94');
+            UPDATE item SET base_location_id={id} WHERE item_pid=1;"
+        );
+        fixture.connection.execute_batch(&sql).unwrap();
+        let catalog = fixture.read(false).unwrap();
+        let track = &catalog.tracks()[0];
+        assert!(track.afc_path.as_deref().unwrap().contains("/F94/"));
+        assert_eq!(track.availability.has_non_purgeable_asset, there, "{id}");
     }
 }
 
@@ -1850,7 +1871,7 @@ fn source300_tokens_must_be_bounded_canonical_decimal_u32_text() {
         for token in [
             "",
             "0",
-            "99",
+            "099",
             "0677",
             " 677",
             "677 ",

@@ -502,6 +502,9 @@ impl NativeFixture {
         fs::create_dir(&dir).unwrap();
         let before = dir.join("before.sqlite");
         let c = Connection::open(&before).unwrap();
+        // Hundreds of statements, each with a journal file made and deleted:
+        // on Windows that was most of an hour for all the tests
+        c.pragma_update(None, "journal_mode", "MEMORY").unwrap();
         let mut schema: Vec<Vec<Value>> = serde_json::from_str(NATIVE_SCHEMA).unwrap();
         if let Some(row) = index {
             schema.push(row.map(Value::from).to_vec());

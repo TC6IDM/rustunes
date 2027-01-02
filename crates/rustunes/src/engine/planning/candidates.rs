@@ -116,17 +116,19 @@ fn allocation_context(catalog: &Catalog, journal: Option<&Journal>) -> Result<Al
 /// library keeps to the folders it uses: the recovery model of a single
 /// insertion (`ordinary_sql`) expects its folder registered already. The
 /// planner accepts the same folders.
+///
+/// Never another one, although another program's songs may be in it: CopyTrans
+/// had left `F94` on a phone, which registered it under a number of its own
+/// making and not among its music folders. The one song of thirty that went
+/// in there arrived whole and was marked as a file the phone may purge.
 pub(crate) fn destination_folders(known: Vec<String>, modelled: bool) -> Vec<String> {
-    if !known.is_empty() && modelled {
-        return known;
+    let apple = || (0..50).map(|group| format!("iTunes_Control/Music/F{group:02}"));
+    let known: BTreeSet<_> = known.into_iter().collect();
+    let registered: Vec<_> = apple().filter(|folder| known.contains(folder)).collect();
+    if modelled && !registered.is_empty() {
+        return registered;
     }
-    let apple = (0..50).map(|group| format!("iTunes_Control/Music/F{group:02}"));
-    known
-        .into_iter()
-        .chain(apple)
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect()
+    apple().collect()
 }
 
 fn word(random: &mut impl Read) -> Result<u64> {
@@ -188,10 +190,14 @@ mod tests {
         let folders = destination_folders(known, false);
         assert_eq!(folders.len(), 50);
         assert!(folders.contains(&"iTunes_Control/Music/F07".to_owned()));
-        let odd = vec!["iTunes_Control/Music/F77".to_owned()];
-        let folders = destination_folders(odd, false);
-        assert_eq!(folders.len(), 51);
-        assert_eq!(folders[50], "iTunes_Control/Music/F77");
+        // Another program's folder takes no song of ours.
+        let odd = "iTunes_Control/Music/F94".to_owned();
+        let own = "iTunes_Control/Music/F07".to_owned();
+        for modelled in [true, false] {
+            assert_eq!(destination_folders(vec![odd.clone()], modelled).len(), 50);
+            let folders = destination_folders(vec![own.clone(), odd.clone()], modelled);
+            assert!(folders.contains(&own) && !folders.contains(&odd));
+        }
     }
 
     #[test]

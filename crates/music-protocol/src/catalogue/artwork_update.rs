@@ -42,6 +42,28 @@ pub fn prepare(
     )
 }
 
+/// The track and the cache ID of an operation file `prepare` wrote; None for
+/// any other one.
+pub fn decode(bytes: &[u8]) -> Option<(u64, u32)> {
+    let value = Value::from_reader(std::io::Cursor::new(bytes)).ok()?;
+    let operations = value.as_dictionary()?.get("operations")?.as_array()?;
+    let [_, update] = operations.as_slice() else {
+        return None;
+    };
+    let update = update.as_dictionary()?;
+    let item = update.get("item")?.as_dictionary()?;
+    if update.get("operation")?.as_string()? != "update_track"
+        || item.len() != 2
+        || !item.contains_key("artwork_checksum")
+    {
+        return None;
+    }
+    Some((
+        update.get("pid")?.as_signed_integer()? as u64,
+        u32::try_from(item.get("artwork_cache_id")?.as_unsigned_integer()?).ok()?,
+    ))
+}
+
 fn target(tracks: &[Track], sync_id: u64) -> Result<&Track> {
     ensure!(sync_id != 0, "artwork target sync identity is zero");
     let mut matches = tracks.iter().filter(|track| track.sync_id == sync_id);
@@ -274,6 +296,8 @@ mod tests {
         );
         assert_eq!(item["artwork_cache_id"].as_unsigned_integer(), Some(100));
         assert_eq!(item["artwork_checksum"].as_unsigned_integer(), Some(21));
+        assert_eq!(decode(&bytes), Some((u64::MAX, 100)));
+        assert_eq!(decode(b"bplist00"), None);
         assert_eq!(
             bytes,
             operation(identity(12), &track(u64::MAX), 100, &cover(), time).unwrap()

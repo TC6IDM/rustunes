@@ -107,6 +107,10 @@ pub fn write(
                 &b.evidence,
             )
         });
+        if let Some(playlist) = metadata_batch.as_ref().and_then(batch_playlist) {
+            // Its one target is the playlist, not a track.
+            report["metadata_batch"]["playlist_id"] = format!("{playlist:016x}").into();
+        }
         serde_json::to_writer_pretty(&mut *out, &report)?;
         writeln!(out)?;
         return Ok(());
@@ -166,12 +170,15 @@ pub fn write(
         }
     }
     if let Some(b) = &metadata_batch {
+        let holds = match batch_playlist(b) {
+            Some(playlist) => format!("playlist {playlist:016x}"),
+            None => format!("{} tracks", b.tracks.len()),
+        };
         writeln!(
             out,
-            "Outstanding: metadata batch {} · {} · {} tracks · base anchor {} · evidence {}",
+            "Outstanding: metadata batch {} · {} · {holds} · base anchor {} · evidence {}",
             b.id.as_i64(),
             b.state.as_str(),
-            b.tracks.len(),
             b.base_anchor,
             terminal(&b.evidence.to_string_lossy())
         )?;
@@ -268,6 +275,14 @@ fn removal_batches_json(outstanding: Option<&BatchRecord>, counts: &BatchCounts)
         "verified_count":counts.verified,"cancelled_count":counts.cancelled,
         "not_applied_count":counts.not_applied})
 }
+/// The playlist a metadata batch writes (`playlist create` and `update`); None
+/// for an edit of tracks.
+fn batch_playlist(batch: &crate::engine::state::journal::MetadataBatchRecord) -> Option<u64> {
+    music_protocol::catalogue::playlist_edit::is_playlist_write(&batch.operation)
+        .then(|| batch.tracks.first().copied())
+        .flatten()
+}
+
 fn write_batch_json(
     id: i64,
     state: &str,

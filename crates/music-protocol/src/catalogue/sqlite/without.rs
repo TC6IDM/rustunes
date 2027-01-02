@@ -1,8 +1,8 @@
 //! A catalogue as a session that removes some of its tracks leaves it, so
 //! the rest of that session can be checked against it as against any prior
 //! state.
-use super::{Album, Artist, ArtworkInventory, Catalog};
-use anyhow::{Result, ensure};
+use super::{Album, Artist, ArtworkInventory, Catalog, Track, shared_sync_ids};
+use anyhow::{Context, Result, ensure};
 use std::collections::{BTreeMap, BTreeSet};
 
 impl Catalog {
@@ -51,15 +51,18 @@ impl Catalog {
 
         let mut albums = BTreeMap::new();
         let mut collected_albums = BTreeMap::new();
+        let mut collected_shared_albums = BTreeSet::new();
         for (id, album) in &self.albums {
-            let members: Vec<_> = tracks
-                .iter()
-                .filter(|t| t.album_sync_id == album.sync_id)
-                .collect();
+            // A shared sync id does not say which album a track is in.
+            let in_album = |t: &Track| match self.shared_album_members.get(&t.sync_id) {
+                Some(row) => row == id,
+                None => t.album_sync_id == album.sync_id,
+            };
+            let members: Vec<_> = tracks.iter().filter(|t| in_album(t)).collect();
             let gone = self
                 .tracks
                 .iter()
-                .filter(|t| t.album_sync_id == album.sync_id && removed.contains(&t.sync_id))
+                .filter(|t| in_album(t) && removed.contains(&t.sync_id))
                 .count();
             ensure!(
                 members.len() + gone == album.live_track_count,
@@ -67,7 +70,11 @@ impl Catalog {
                 album.sync_id
             );
             if members.is_empty() && !after.albums.contains_key(id) {
-                collected_albums.insert(album.sync_id, *id);
+                if self.shared_album_sync_ids.contains(&album.sync_id) {
+                    collected_shared_albums.insert(*id);
+                } else {
+                    collected_albums.insert(album.sync_id, *id);
+                }
                 continue;
             }
             albums.insert(
@@ -79,6 +86,19 @@ impl Catalog {
                 },
             );
         }
+        // An album whose namesakes by sync id are all collected has it alone.
+        let shared_album_sync_ids = shared_sync_ids(&albums);
+        let shared_album_members: BTreeMap<u64, i64> = self
+            .shared_album_members
+            .iter()
+            .filter(|(track, row)| {
+                kept(track)
+                    && albums
+                        .get(row)
+                        .is_some_and(|album| shared_album_sync_ids.contains(&album.sync_id))
+            })
+            .map(|(track, row)| (*track, *row))
+            .collect();
         let mut artists = BTreeMap::new();
         for (id, artist) in &self.artists {
             let members = tracks
@@ -140,11 +160,29 @@ impl Catalog {
                 orphan_album_cache_ids.insert(*internal, cache);
             }
         }
+        let mut shared_album_cache_ids = BTreeMap::new();
+        for (row, cache) in &old.shared_album_cache_ids {
+            if collected_shared_albums.contains(row) {
+                if after.artwork.orphan_album_cache_ids.get(row) == Some(cache) {
+                    orphan_album_cache_ids.insert(*row, *cache);
+                }
+                continue;
+            }
+            let album = albums
+                .get(row)
+                .context("shared album artwork join absent")?;
+            if shared_album_sync_ids.contains(&album.sync_id) {
+                shared_album_cache_ids.insert(*row, *cache);
+            } else {
+                album_cache_ids.insert(album.sync_id, *cache);
+            }
+        }
         let held: BTreeSet<u32> = track_cache_ids
             .values()
             .chain(album_cache_ids.values())
             .chain(orphan_album_cache_ids.values())
             .chain(old.unsynced_album_cache_ids.values())
+            .chain(shared_album_cache_ids.values())
             .chain(&old.cached_ids)
             .copied()
             .collect();
@@ -173,6 +211,7 @@ impl Catalog {
                 .collect(),
             album_cache_ids,
             orphan_album_cache_ids,
+            shared_album_cache_ids,
             ..old.clone()
         };
 
@@ -187,6 +226,8 @@ impl Catalog {
             artists,
             unsynced_albums: self.unsynced_albums.clone(),
             unsynced_artists: self.unsynced_artists.clone(),
+            shared_album_sync_ids,
+            shared_album_members,
             composers,
             track_composers,
             title_sorts: self
@@ -219,6 +260,7 @@ impl Catalog {
                 .copied()
                 .collect(),
             stray_sync_ids: self.stray_sync_ids.clone(),
+            playlist_sync_ids: self.playlist_sync_ids.clone(),
             music_folders: self.music_folders.clone(),
             tracks,
             artwork,

@@ -1968,8 +1968,9 @@ DESIGN, CONFIRMED.
   as Kept with its cover pending.
 - The follow-up step sends only ALAC covers, so any other format's cover rides
   in its insert batch, also when its album is already on the phone; the album
-  keeps its image or takes the new one. Under `push` the album's image must
-  stay as it was: such a cover rides only when the album's permanent original
+  keeps its image or takes the new one. `push --song-covers` does the same, for
+  playlists whose songs all name the playlist as their album. Under a plain
+  `push` the album's image must stay as it was: such a cover rides only when the album's permanent original
   on the phone holds exactly its bytes, read back once per album and cover
   before the batch. Otherwise the track goes without its cover and the run
   names it. CONFIRMED: an MP3 and an AAC carrying an existing album's own
@@ -2433,6 +2434,7 @@ sync captures the phone's state before each batch, so it moves between
 | `insert` | Adding tracks in insert batches: uploads and their verification. |
 | `covers` | Sending and verifying covers that did not ride with their tracks. |
 | `metadata` | Sending tag updates in metadata sessions. |
+| `playlist` | Sending a playlist in one metadata session. |
 | `artist_tags` | With `link-artists` on, after `sync` or `push`: writing the Apple Music artist IDs found into `.m4a` source files (section 9.6). |
 | `remove` | Removing tracks in removal batches (`delete`, `prune`, `clear`, `sync`'s removals, replacements). |
 | `verify_audio`, `verify_artwork` | `verify` reading back audio and covers. |
@@ -2557,8 +2559,8 @@ its details.
 The command waits for one line on stdin. `yes` or `y` (any case) goes on;
 anything else, or the end of stdin, declines, and the command ends with
 outcome `cancelled` and exit code 3. The `report` before it shows what is
-being confirmed (`removal_selection`, `replacement_proposal`, `change_plan` or
-`metadata_edit`). Pass `--yes` to skip the question, or `--dry-run` to only
+being confirmed (`removal_selection`, `replacement_proposal`, `change_plan`,
+`metadata_edit` or `playlist_plan`). Pass `--yes` to skip the question, or `--dry-run` to only
 see the proposal.
 
 | Code | Asked by | Details |
@@ -2568,6 +2570,8 @@ see the proposal.
 | `replace_tracks` | `sync --replace-library`, `--replace-changed` | `tracks`, `sources` |
 | `apply_change_plan` | `apply` of a plan that removes tracks | `removals`, `additions`, `updates` |
 | `send_edit` | `metadata set` | `tracks` |
+| `send_cover` | `metadata cover` | `title` |
+| `send_playlist` | `playlist create`, `playlist update` | `songs`, `new` |
 | `link_artists` | `config link-artists on` | `writes_files`, `sends_to_apple`: the prompt says what is sent to Apple and that `sync` and `push` write into `.m4a` files, and asks for a backup first. Declining leaves `link_artists` unchanged (off, or `"unusable"` if the stored value cannot be read) and the command ends with outcome `declined` and exit code 0 |
 
 ### 10.7 `report`
@@ -2597,6 +2601,10 @@ command may write several reports: `sync` writes `removal`, `plan` and `sync`.
 | `artwork` | `artwork` | `result` (`unchanged`, `planned`, `verified`), `track_id`, `cache_id`, `bytes`, `message` |
 | `metadata_edit` | `metadata set` | `tracks` (`track_id`, `fields`), `operation` |
 | `metadata_set` | `metadata set` | `outcome`, `updated`, `message` |
+| `metadata_cover` | `metadata cover` | `outcome`, `cover` (the number it has on the phone), `message` |
+| `playlists` | `playlist list` | `playlists`, as `playlist list --json` prints them: `playlist_id`, `name`, `songs`, `track_ids`, `can_change`, and `reason` when it can't be |
+| `playlist_plan` | `playlist create`, `playlist update` | `playlist_id`, `new`, `name`, `name_before`, `songs_before`, `track_ids`, `added`, `taken_out` |
+| `playlist_write` | the same | `outcome`, `playlist_id`, `songs`, `message` |
 | `metadata_plan` | `metadata plan` | The intent it prints. |
 | `verification` | `verify` | As `verify --json` prints it. |
 | `recovery` | `resume` | As `resume --json` prints it. |

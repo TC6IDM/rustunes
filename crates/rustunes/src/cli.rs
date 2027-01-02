@@ -11,6 +11,7 @@ pub(crate) mod library_view;
 mod logging;
 mod machine;
 mod metadata_set;
+mod playlist;
 mod progress;
 mod pull;
 mod recovery;
@@ -18,6 +19,7 @@ mod replace;
 mod source_inspection;
 pub(crate) mod source_scan;
 mod source_validation;
+mod track_cover;
 use crate::engine;
 use crate::engine::execution::device;
 use crate::engine::planning::additive;
@@ -122,6 +124,8 @@ enum MetadataCommand {
         #[arg(long)]
         output: Option<PathBuf>,
     },
+    /// Give a song on the phone another cover without sending the song again, so it keeps its plays.
+    Cover(track_cover::Request),
     /// Edit a track's fields on the phone in one verified native session.
     Set {
         #[arg(value_parser = library_view::parse_id)]
@@ -227,6 +231,11 @@ enum Command {
     Metadata {
         #[command(subcommand)]
         action: MetadataCommand,
+    },
+    /// Show the phone's playlists, make one, or change one a computer put there.
+    Playlist {
+        #[command(subcommand)]
+        action: playlist::PlaylistCommand,
     },
     /// Remove absent tracks inserted by this tool for the exact source directory.
     Prune {
@@ -336,6 +345,9 @@ enum Command {
         /// New tracks, with their covers, per native session, as for sync.
         #[arg(long, default_value_t = DEFAULT_BATCH, value_parser = clap::value_parser!(u64).range(1..=MAX_BATCH))]
         batch_size: u64,
+        /// Each new song keeps its own cover, also when its album on the phone shows another image: the album then shows that cover. Without it such a song goes without a cover.
+        #[arg(long)]
+        song_covers: bool,
         /// Send the files in subfolders too; without it only the files directly in the directory are sent.
         #[arg(long)]
         recursive: bool,
@@ -912,6 +924,10 @@ fn run_state(command: &Command) -> Option<PathBuf> {
         | Command::Metadata {
             action: MetadataCommand::Set { state_dir, .. },
         } => state_dir.clone(),
+        Command::Metadata {
+            action: MetadataCommand::Cover(request),
+        } => request.state_dir.clone(),
+        Command::Playlist { action } => action.state_dir().map(std::path::Path::to_path_buf),
         Command::Prune { options, .. }
         | Command::Delete { options, .. }
         | Command::Clear { options } => options.state_dir().map(std::path::Path::to_path_buf),
@@ -1043,10 +1059,13 @@ fn flac_to_alac_replaced(
 
 /// Commands that open phone services; the rest work from local files.
 fn reaches_phone(command: &Command) -> bool {
+    if let Command::Playlist { action } = command {
+        return action.reaches_phone();
+    }
     matches!(
         command,
         Command::Metadata {
-            action: MetadataCommand::Set { .. },
+            action: MetadataCommand::Set { .. } | MetadataCommand::Cover(_),
         } | Command::Prune { .. }
             | Command::Delete { .. }
             | Command::Clear { .. }
@@ -1079,7 +1098,8 @@ fn reaches_phone(command: &Command) -> bool {
 /// with it rustunes keeps to USB (which also keeps tests run against a
 /// stand-in usbmuxd off this network).
 fn falls_back_to_wifi(cli: &Cli, socket_set: bool) -> bool {
-    !(cli.wifi || cli.wifi_address.is_some())
+    cfg!(target_os = "linux")
+        && !(cli.wifi || cli.wifi_address.is_some())
         && !socket_set
         && (reaches_phone(&cli.command)
             || matches!(
@@ -1458,6 +1478,7 @@ async fn dispatch(
                     dry_run,
                     seconds,
                     add_only: false,
+                    song_covers: false,
                     batch_size: batch_size as usize,
                     plan_options: &plan_options,
                     pinned: None,
@@ -1489,6 +1510,7 @@ async fn dispatch(
             host_name,
             seconds,
             batch_size,
+            song_covers,
             recursive,
             include,
             exclude,
@@ -1520,6 +1542,7 @@ async fn dispatch(
                     dry_run,
                     seconds,
                     add_only: true,
+                    song_covers,
                     batch_size: batch_size as usize,
                     plan_options: &plan_options,
                     pinned: None,
@@ -1684,6 +1707,18 @@ async fn dispatch(
                 yes,
             };
             if !engine.scope(metadata_set::run(request, engine)).await? {
+                return Ok(ExitCode::from(3));
+            }
+        }
+        Command::Metadata {
+            action: MetadataCommand::Cover(request),
+        } => {
+            if !engine.scope(track_cover::run(request, engine)).await? {
+                return Ok(ExitCode::from(3));
+            }
+        }
+        Command::Playlist { action } => {
+            if !engine.scope(playlist::run(action, engine)).await? {
                 return Ok(ExitCode::from(3));
             }
         }

@@ -353,8 +353,9 @@ where
 }
 
 /// Hold directory descriptors and access owned attempts through /proc/self/fd,
-/// so an ancestor rename cannot redirect capture writes. Only Linux's atomic
-/// no-replace publication is supported; no clobbering fallback is permitted.
+/// so an ancestor rename cannot redirect capture writes. Only an atomic
+/// no-replace publication is supported (Linux, macOS and Cygwin each have one);
+/// no clobbering fallback is permitted.
 struct AttemptStorage {
     trace: PathBuf,
     parent_path: PathBuf,
@@ -415,15 +416,14 @@ impl AttemptStorage {
         attempt.check(&self.directory)?;
         let from = component(&attempt.name)?;
         let to = component(&self.target)?;
-        // SAFETY: live owned descriptors, NUL-terminated single components and
-        // Linux RENAME_NOREPLACE prevent replacing any existing target entry.
+        // SAFETY: live owned descriptors and NUL-terminated single components;
+        // no existing target entry is ever replaced.
         let result = unsafe {
-            libc::renameat2(
+            rename_without_replacing(
                 self.directory.as_raw_fd(),
                 from.as_ptr(),
                 self.parent.as_raw_fd(),
                 to.as_ptr(),
-                libc::RENAME_NOREPLACE,
             )
         };
         if result != 0 {
@@ -439,6 +439,45 @@ impl AttemptStorage {
         )
     }
 }
+#[cfg(target_os = "linux")]
+unsafe fn rename_without_replacing(
+    from: libc::c_int,
+    old: *const libc::c_char,
+    to: libc::c_int,
+    new: *const libc::c_char,
+) -> libc::c_int {
+    unsafe { libc::renameat2(from, old, to, new, libc::RENAME_NOREPLACE) }
+}
+#[cfg(target_os = "macos")]
+unsafe fn rename_without_replacing(
+    from: libc::c_int,
+    old: *const libc::c_char,
+    to: libc::c_int,
+    new: *const libc::c_char,
+) -> libc::c_int {
+    unsafe { libc::renameatx_np(from, old, to, new, libc::RENAME_EXCL) }
+}
+#[cfg(target_os = "cygwin")]
+unsafe fn rename_without_replacing(
+    from: libc::c_int,
+    old: *const libc::c_char,
+    to: libc::c_int,
+    new: *const libc::c_char,
+) -> libc::c_int {
+    // Cygwin has Linux's call and value (<cygwin/fs.h>); the libc crate has not.
+    const RENAME_NOREPLACE: libc::c_uint = 1;
+    unsafe extern "C" {
+        fn renameat2(
+            from: libc::c_int,
+            old: *const libc::c_char,
+            to: libc::c_int,
+            new: *const libc::c_char,
+            flags: libc::c_uint,
+        ) -> libc::c_int;
+    }
+    music_protocol::cygwin::patiently(|| unsafe { renameat2(from, old, to, new, RENAME_NOREPLACE) })
+}
+
 struct AttemptDirectory {
     directory: File,
     name: OsString,
@@ -484,8 +523,23 @@ impl AttemptDirectory {
         Ok(())
     }
 }
+#[cfg(not(target_os = "macos"))]
 fn fd_path(file: &File) -> PathBuf {
     PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd()))
+}
+/// macOS has no path through a descriptor, only the path a descriptor has now.
+/// A rename after this is caught by the checks around each use.
+#[cfg(target_os = "macos")]
+fn fd_path(file: &File) -> PathBuf {
+    let mut path = [0u8; libc::PATH_MAX as usize];
+    // SAFETY: F_GETPATH writes at most PATH_MAX bytes, NUL included.
+    let result = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETPATH, path.as_mut_ptr()) };
+    if result != 0 {
+        // No file has this name, so whatever is done with it fails.
+        return PathBuf::from("/dev/null/renamed");
+    }
+    let end = path.iter().position(|b| *b == 0).unwrap_or(path.len());
+    PathBuf::from(OsStr::from_bytes(&path[..end]))
 }
 fn component(name: &OsStr) -> Result<CString> {
     ensure!(
@@ -727,7 +781,7 @@ async fn capture_inner_options(
     check_capture(control)?;
     if let Some(anchors) = &anchors {
         ensure!(
-            anchors.database_pid() == catalog.database_pid(),
+            anchors.may_accompany(catalog.database_pid()),
             "copied CDB and SQL catalogue identities differ"
         );
     }

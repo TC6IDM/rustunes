@@ -18,7 +18,7 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use music_protocol::catalogue::identity::LibraryIdentity;
-use music_protocol::protocol::transfer::Transfer;
+use music_protocol::protocol::transfer::{Transfer, is_staging_leftover};
 use std::{fs, path::Path, sync::Arc, time::Duration};
 use tokio::time::{Instant, timeout_at};
 
@@ -89,7 +89,7 @@ pub(crate) async fn remove_unfinished(
         .names(STAGING)
         .await?
         .into_iter()
-        .filter(|name| name != "." && name != "..")
+        .filter(|name| is_staging_leftover(name))
         .collect();
     ensure!(
         left.is_empty(),

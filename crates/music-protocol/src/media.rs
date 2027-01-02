@@ -1,6 +1,16 @@
 //! Bounded local media observations and stable fingerprints.
 //! These facts do not confer device execution or application ownership authority.
 
+/// What FFmpeg calls the source on its standard input. Linux reopens it by its
+/// descriptor. Elsewhere FFmpeg reads the pipe or the file where it stands, so
+/// a file is rewound before it is handed over; on Windows FFmpeg is a native
+/// program, which knows nothing of `/proc`.
+pub const FFMPEG_STDIN: &str = if cfg!(target_os = "linux") {
+    "/proc/self/fd/0"
+} else {
+    "pipe:0"
+};
+
 pub mod artist_id;
 pub mod artwork;
 pub mod artwork_inventory;

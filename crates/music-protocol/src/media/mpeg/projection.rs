@@ -303,13 +303,13 @@ fn project_tags(
 ) -> Result<Metadata> {
     numbering(tags.track, tags.track_total, "track")?;
     numbering(tags.disc, tags.disc_total, "disc")?;
-    // A full date (`2024-05-01`, `2024-05-01T07:00:00Z`) gives its year.
+    // A full date (`2024-05-01`, `2024-05-01T07:00:00Z`, `20240501`) gives its year.
     let year = text(&tags.release_date, "release date", false)?
         .map(|value| {
             ensure!(
                 value.len() >= 4
                     && value.as_bytes()[..4].iter().all(u8::is_ascii_digit)
-                    && (value.len() == 4 || value.as_bytes()[4] == b'-'),
+                    && crate::media::metadata::ends_after_year(&value),
                 "a release date must start with a four-digit year"
             );
             let year = value[..4].parse::<u32>()?;
@@ -671,6 +671,14 @@ mod tests {
             ),
             (&None, &None, &None, None, &None)
         );
+        let year = |date: &str| {
+            let mut dated = artists(&["Artist A"], &[]);
+            dated.release_date = vec![date.into()];
+            project_tags(&dated, false, None).ok().map(|m| m.year)
+        };
+        assert_eq!(year("20220528"), Some(Some(2022)));
+        assert_eq!(year("2022-05-28"), Some(Some(2022)));
+        assert_eq!(year("20229928"), None);
         // An emptied tag projects as a removed one.
         assert_eq!(
             m,

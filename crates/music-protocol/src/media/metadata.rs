@@ -234,6 +234,20 @@ fn from_mp4(mp4: &Mp4File, timing: crate::media::timing::Timing) -> Result<Metad
     })
 }
 
+/// Whether a date that starts with a four-digit year goes on as a date does:
+/// not at all (`2024`), with a dash (`2024-05-01`), or as a compact date
+/// (`20240501`, what yt-dlp and FFmpeg write into a file).
+pub(crate) fn ends_after_year(date: &str) -> bool {
+    let bytes = date.as_bytes();
+    let two = |at: usize| (bytes[at] - b'0') * 10 + bytes[at + 1] - b'0';
+    bytes.len() == 4
+        || bytes.get(4) == Some(&b'-')
+        || (bytes.len() == 8
+            && bytes.iter().all(u8::is_ascii_digit)
+            && (1..=12).contains(&two(4))
+            && (1..=31).contains(&two(6)))
+}
+
 fn standard_year(tag: &Ilst) -> Result<Option<u32>> {
     let dates = standard_text(tag, *b"\xa9day")?;
     let Some(date) = tag_values(&dates).next() else {
@@ -246,10 +260,7 @@ fn standard_year(tag: &Ilst) -> Result<Option<u32>> {
         prefix.bytes().all(|b| b.is_ascii_digit()),
         "invalid standard date year"
     );
-    ensure!(
-        date.len() == 4 || date.as_bytes().get(4) == Some(&b'-'),
-        "unsupported standard date format"
-    );
+    ensure!(ends_after_year(date), "unsupported standard date format");
     let year = prefix.parse::<u32>()?;
     ensure!(year > 0, "zero standard date year");
     Ok(Some(year))
@@ -1309,6 +1320,20 @@ mod tests {
             AtomData::UTF8("2026arbitrary".into()),
         ));
         assert!(standard_year(&tag).is_err());
+        for (date, year) in [
+            ("20260319", Some(2026)),
+            ("2026", Some(2026)),
+            ("20261319", None),
+            ("20260332", None),
+            ("2026031", None),
+            ("202603190", None),
+        ] {
+            tag.replace_atom(Atom::new(
+                AtomIdent::Fourcc(*b"\xa9day"),
+                AtomData::UTF8(date.into()),
+            ));
+            assert_eq!(standard_year(&tag).ok().flatten(), year, "{date}");
+        }
         let empty = Ilst::new();
         assert_eq!(standard_year(&empty).unwrap(), None);
         assert_eq!(standard_rating(&empty).unwrap(), None);

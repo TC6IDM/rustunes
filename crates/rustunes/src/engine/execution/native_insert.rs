@@ -34,7 +34,8 @@ use crate::engine::state::journal::{
 };
 use music_protocol::protocol::session::{self, Session};
 use music_protocol::protocol::transfer::{
-    MAX_AUDIO, MAX_BOUNDED_OPS, MAX_SESSION_OPS, METADATA, SIGNATURE, Transfer, hex, same_file,
+    MAX_AUDIO, MAX_BOUNDED_OPS, MAX_SESSION_OPS, METADATA, SIGNATURE, Transfer, hex,
+    is_staging_leftover, same_file,
 };
 
 const SMALL: u64 = 1024 * 1024;
@@ -637,7 +638,7 @@ async fn namespace_guard(
     afc.require_directory_or_absent(STAGING_MEDIA).await?;
     let names = afc.names("iTunes_Control/Sync/Media").await?;
     ensure!(
-        names.iter().all(|name| name == "." || name == ".."),
+        !names.iter().any(|name| is_staging_leftover(name)),
         "metadata namespace contains leftovers; nothing removed or overwritten"
     );
     for path in [METADATA, SIGNATURE, stage, bare, destination] {
@@ -684,7 +685,7 @@ async fn shared_namespace_guard(afc: &mut Transfer, folders: &BTreeSet<&str>) ->
     afc.require_directory_or_absent(STAGING_MEDIA).await?;
     let names = afc.names("iTunes_Control/Sync/Media").await?;
     ensure!(
-        names.iter().all(|name| name == "." || name == ".."),
+        !names.iter().any(|name| is_staging_leftover(name)),
         "metadata namespace contains leftovers; nothing removed or overwritten"
     );
     for path in [METADATA, SIGNATURE] {

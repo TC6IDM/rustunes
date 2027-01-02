@@ -22,7 +22,7 @@ use crate::{
 use anyhow::ensure;
 use music_protocol::catalogue::identity;
 use music_protocol::catalogue::sqlite::Catalog;
-use music_protocol::protocol::transfer::{MAX_BOUNDED_OPS, Transfer, hex};
+use music_protocol::protocol::transfer::{MAX_BOUNDED_OPS, Transfer, hex, is_staging_leftover};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeSet, time::Duration};
@@ -193,7 +193,8 @@ pub(super) async fn observe(
             .collect()
     };
     let id = attempt.id.as_i64();
-    let staged = listed(afc.names_if_present(STAGING).await?);
+    let mut staged = listed(afc.names_if_present(STAGING).await?);
+    staged.retain(|n| is_staging_leftover(n));
     let file_absent = match attempt.prepared.kind {
         AttemptKind::Insert => {
             ensure!(

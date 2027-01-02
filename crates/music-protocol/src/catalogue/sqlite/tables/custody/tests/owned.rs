@@ -34,6 +34,10 @@ fn owned_materialization_same_byte_leaf_replacement_after_return_refuses() {
     assert!(owner.recheck().is_err());
 }
 #[test]
+#[cfg_attr(
+    target_os = "cygwin",
+    ignore = "Windows moves no directory that has an open file in it"
+)]
 fn owned_materialization_same_byte_root_replacement_after_return_refuses() {
     let case = Case::new();
     let (budget, _) = controlled();

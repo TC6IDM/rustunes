@@ -99,6 +99,102 @@ pub(crate) fn manifest(records: &[(&str, u64)]) -> Value {
         ),
     ])
 }
+/// The manifest with one more record, which asks for a playlist.
+fn with_playlist(mut value: Value, id: &str, part: u64) -> Value {
+    value
+        .as_dictionary_mut()
+        .and_then(|root| root.get_mut("Params")?.as_dictionary_mut())
+        .and_then(|params| params.get_mut("AssetManifest")?.as_dictionary_mut())
+        .and_then(|manifest| manifest.get_mut("Media")?.as_array_mut())
+        .unwrap()
+        .push(dict(vec![
+            ("AssetID", id.into()),
+            ("AssetType", "Playlist".into()),
+            ("IsDownload", true.into()),
+            ("Variant", dict(vec![("AssetParts", part.into())])),
+        ]));
+    value
+}
+
+/// A real phone (iOS 27.3) asked for three playlists' covers and one old song's
+/// Genius beside the three new songs, in the session that sent them and in the
+/// one that took them out again.
+#[test]
+fn covers_of_playlists_already_there_are_declined_beside_own_songs() {
+    let snapshot = synthetic("id", 28);
+    // The fixture's one playlist has sync id -11.
+    let songs = snapshot
+        .audio_batch_with_artwork(&[("501".to_owned(), true), ("502".to_owned(), false)])
+        .unwrap();
+    let asked = with_playlist(manifest(&[("501", 3), ("999", 4), ("502", 1)]), "-11", 2);
+    assert_eq!(songs.validate_manifest(&asked, 2).unwrap(), ["999", "-11"]);
+    let nothing = snapshot.metadata_without_tracks();
+    let asked = with_playlist(manifest(&[("999", 4)]), "-11", 2);
+    assert_eq!(
+        nothing.validate_manifest(&asked, 2).unwrap(),
+        ["999", "-11"]
+    );
+}
+
+#[test]
+fn a_playlist_is_declined_only_for_its_cover_and_only_when_known() {
+    let snapshot = synthetic("id", 28);
+    let songs = snapshot.audio_batch(&["501".to_owned()]).unwrap();
+    let own = || manifest(&[("501", 1)]);
+    for (id, part) in [
+        ("-11", 0),
+        ("-11", 1),
+        ("-11", 3),
+        ("-11", 4),
+        ("77", 2),
+        ("999", 2),
+        ("501", 2),
+    ] {
+        assert!(
+            songs
+                .validate_manifest(&with_playlist(own(), id, part), 2)
+                .is_err(),
+            "{id} {part}"
+        );
+    }
+    let twice = with_playlist(with_playlist(own(), "-11", 2), "-11", 2);
+    assert!(songs.validate_manifest(&twice, 2).is_err());
+    // A playlist alone doesn't stand in for the song that was sent.
+    assert!(
+        songs
+            .validate_manifest(&with_playlist(manifest(&[]), "-11", 2), 2)
+            .is_err()
+    );
+}
+
+#[test]
+fn a_song_never_passes_for_the_playlist_being_written() {
+    let snapshot = synthetic("id", 28);
+    let session = snapshot.metadata_for_playlist(999);
+    assert!(
+        session
+            .validate_manifest(&manifest(&[("999", 4)]), 2)
+            .is_err()
+    );
+}
+
+#[test]
+fn a_new_playlists_own_cover_is_declined_in_its_own_session_only() {
+    let snapshot = synthetic("id", 28);
+    let asked = with_playlist(with_playlist(manifest(&[]), "-11", 2), "4242", 2);
+    let session = snapshot.metadata_for_playlist(4242);
+    assert_eq!(
+        session.validate_manifest(&asked, 2).unwrap(),
+        ["-11", "4242"]
+    );
+    assert!(
+        snapshot
+            .metadata_without_tracks()
+            .validate_manifest(&asked, 2)
+            .is_err()
+    );
+}
+
 fn set(value: &mut Value, path: &[&str], replacement: Value) {
     let mut current = value;
     for key in &path[..path.len() - 1] {

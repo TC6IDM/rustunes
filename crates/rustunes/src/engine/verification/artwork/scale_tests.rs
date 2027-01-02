@@ -201,14 +201,11 @@ async fn covers_are_read_at_the_scale_one_listing_finds() {
     assert_eq!(read.unwrap(), Some((371, 371)));
     assert_eq!(probes, probed(&[371]));
 
-    // On a 2x phone a 120x100 cover must have a rendition at 96.
+    // On a 2x phone a 120x100 cover should have a rendition at 96. Without
+    // one its exact original is enough.
     let (phone, expected) = phone_with_cover(Some(&["96x96"]), (120, 100), None);
     let (read, probes) = read_cover(phone, expected).await;
-    let error = format!("{:#}", read.unwrap_err());
-    assert!(
-        error.contains("no qualified permanent artwork rendition"),
-        "{error}"
-    );
+    assert_eq!(read.unwrap(), None);
     assert_eq!(probes, probed(&Scale::X2.edges()));
 
     // On a 3x phone it has none, and its original is the whole proof.
@@ -226,9 +223,11 @@ async fn covers_are_read_at_the_scale_one_listing_finds() {
         assert_eq!(read.unwrap(), None);
         assert_eq!(probes, probed(&both));
     }
+    // A larger one should have a rendition, and passes on its original too.
     let (phone, expected) = phone_with_cover(None, (150, 150), None);
-    let (read, _) = read_cover(phone, expected).await;
-    assert!(read.is_err());
+    let (read, probes) = read_cover(phone, expected).await;
+    assert_eq!(read.unwrap(), None);
+    assert_eq!(probes, probed(&both));
 
     // Folders of both scales refuse before any cover is probed.
     let (phone, expected) = phone_with_cover(Some(&["556x556", "371x371"]), (400, 400), Some(371));

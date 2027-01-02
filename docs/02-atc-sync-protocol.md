@@ -739,6 +739,8 @@ operations:
 
 The constructor shares the insert path with an existing PID. Triggers in the host: change codes `tdpd` and `atmp` (AMP `0x14046a25f`, `0x140469e13`). The host builds a candidate dictionary, compares it with the cached copy using `CFEqual`, and logs `skipping update_playlist operation` when equal (`0x46a3c2-0x46a450`). INFERRED uses are rename, reorder and membership change. None was tested on a phone.
 
+`rustunes playlist update` sends it with an existing PID, the complete ordered list, and the name, dates and view settings the phone holds. OBSERVED from another host: CopyTrans Manager sent an `update_playlist` with the complete ordered list for a playlist it had made, and the phone then held exactly those songs in that order. One with an empty list was sent too, for a playlist that was already empty. What the phone writes row by row was not captured, so the result is checked more loosely in one place only: the written playlist's own `container` columns may change, and the receipt lists which did. Its name, members, order and count must be the ones sent, and every other row the phone's, as after `insert_playlist`.
+
 ### 10.3 delete_playlist
 
 CONFIRMED.
@@ -885,7 +887,7 @@ Media:
 | Key | Type | Meaning |
 | --- | --- | --- |
 | `Media` | array of dictionaries | One entry per requested asset. The largest recorded count is 54 (the reset reference session). The Linux client rejects a manifest of more than 1,024 entries. INFERRED: 1,024 is a client-side safety bound taken from one design statement. No capture approaches it and no phone limit was observed. |
-| `AssetType` | string | `Music` |
+| `AssetType` | string | `Music`, or `Playlist` for the cover of a playlist (section 14.2) |
 | `IsDownload` | bool | `true` for host-to-phone transfer. Apple's host acts only on `IsDownload` entries. |
 | `AssetID` | string | The track PID as a bare signed decimal. No prefix. Apple's parser also accepts `track:<n>` and a form with other prefixes (artwork, lyrics, genius), but the live phone sends the bare form. |
 | `Variant.AssetParts` | integer | Bit mask of the parts the phone wants. |
@@ -1070,6 +1072,10 @@ There is no size-mismatch or checksum class. When Apple's host receives a `FileE
 - A phone-side log line `ATError21` appeared when a client closed the connection without delivering audio: the transfer failed through a Store fallback and the phone removed the unfinished item.
 
 During Linux sessions the phone asked for artwork (part 2) and Genius (part 4) of two unrelated tracks. The client declined them with `FileError` code 16, `ErrorIsVisible: false`, after completing its own audio. The unrelated tracks survived. A client must apply this refusal only to reviewed ancillary-only requests (artwork-only or Genius-only) of tracks that already exist. It must never send it for its own audio, for mixed parts of its own track, or for unknown IDs. If a manifest contains any record outside the expected set, the client should stop before sending any `FileComplete` or `FileError`.
+
+An iPhone on iOS 27.3 asked for three ordinary playlists too, in every session: `AssetType: Playlist`, the container's sync ID as `AssetID`, part 2 (the cover). Another program had put those playlists there. The same refusal applies, and only to part 2 of a playlist that is in the catalogue or that the session itself writes. Refusing the whole manifest instead left the session's own songs without audio, and each batch was taken out again. With the refusal, the same three songs went in at the first try, and the session that then made a playlist ended well too. Every older track and playlist was as before.
+
+**Sending a playlist's cover.** Observed on iOS 27.3 with one playlist: `update_playlist` with `artwork_cache_id` in `container` (a fresh number, allocated as for songs) makes the phone ask for `AssetType: Playlist`, the playlist's ID, part 2. The JPEG goes to `Airlock/Media/Artwork/<ID>` and one `FileComplete` with an empty `AssetPath` completes it, as for a song's cover. Afterwards `artwork_token` has the number with `entity_type` 1, `artwork_type` 5 and source 300, and the Music app shows the picture. OPEN: whether a later `update_playlist` without the number keeps the cover.
 
 ### 14.3 Interruption
 

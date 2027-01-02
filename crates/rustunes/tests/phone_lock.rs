@@ -4,7 +4,6 @@
 use std::{
     fs::File,
     io::{Read, Write},
-    os::unix::net::UnixListener,
     path::{Path, PathBuf},
     process::{Command, Output, Stdio},
 };
@@ -23,11 +22,26 @@ fn scratch(name: &str) -> PathBuf {
     directory
 }
 
+/// A socket file, or a port where Apple's service is one.
+#[cfg(not(target_os = "cygwin"))]
+fn listen(directory: &Path) -> (std::os::unix::net::UnixListener, PathBuf) {
+    let socket = directory.join("usbmuxd");
+    (
+        std::os::unix::net::UnixListener::bind(&socket).unwrap(),
+        socket,
+    )
+}
+#[cfg(target_os = "cygwin")]
+fn listen(_: &Path) -> (std::net::TcpListener, PathBuf) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    (listener, address.into())
+}
+
 /// A usbmuxd at a socket in `directory` that lists one phone over USB and
 /// closes any other request, such as for its pairing record.
 fn usbmuxd(directory: &Path) -> PathBuf {
-    let socket = directory.join("usbmuxd");
-    let listener = UnixListener::bind(&socket).unwrap();
+    let (listener, socket) = listen(directory);
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(mut stream) = stream else { continue };

@@ -45,7 +45,12 @@ pub(super) fn assign(rows: &mut [SourceDecision], catalog: &Catalog) -> Result<(
         let Some(track) = tracks.get(&id) else {
             continue;
         };
-        if covered.contains(&track.album_sync_id) {
+        // An album whose sync id another album holds too cannot be named.
+        if covered.contains(&track.album_sync_id)
+            || catalog
+                .shared_album_sync_ids()
+                .contains(&track.album_sync_id)
+        {
             continue;
         }
         let key = (

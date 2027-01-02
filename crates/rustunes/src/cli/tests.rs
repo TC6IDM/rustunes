@@ -373,6 +373,20 @@ fn wifi_finds_the_phone_first_only_for_commands_that_reach_it() {
     assert!(reaches(&["device", "info"]));
     assert!(!reaches(&["device", "list"]));
     assert!(!reaches(&["scan", "/tmp/music"]));
+    assert!(reaches(&["playlist", "list"]));
+    assert!(reaches(&["playlist", "update", "Mix", "--add", ID]));
+    // A saved snapshot is read from this computer alone.
+    assert!(!reaches(&["playlist", "list", "--snapshot", "/tmp/s"]));
+    assert!(!reaches(&[
+        "playlist",
+        "create",
+        "Mix",
+        "--track",
+        ID,
+        "--snapshot",
+        "/tmp/s",
+        "--dry-run",
+    ]));
     assert!(!reaches(&["inspect", "/tmp/track.m4a"]));
     for shell in ["bash", "zsh", "fish"] {
         assert!(!reaches(&["completions", shell]));
@@ -392,6 +406,10 @@ fn wifi_finds_the_phone_first_only_for_commands_that_reach_it() {
 }
 
 #[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "phones are looked for over Wi-Fi on Linux only"
+)]
 fn without_wifi_chosen_commands_that_reach_or_list_phones_look_there_when_usb_has_none() {
     let falls_back = |args: &[&str], socket_set: bool| {
         let cli = Cli::try_parse_from([&["rustunes"], args].concat()).unwrap();
@@ -1157,4 +1175,28 @@ fn album_artist_lines_name_the_album_the_artist_and_why() {
          ALBUM ARTIST \"Zq Half\": 2 songs under \"Zq Band\", the artist they all list. The phone keeps them where they are for now; see SKIP below.\n\
          ALBUM ARTIST \"Zq Settled\": 2 songs under \"Zq Band\", the artist they all list.\n"
     );
+}
+
+/// A song's number as `library list` prints it.
+const ID: &str = "0123456789abcdef";
+
+#[test]
+fn a_playlist_change_names_the_whole_list_or_an_edit_of_it() {
+    let parses = |args: &[&str]| {
+        Cli::try_parse_from([&["tool", "playlist", "update", "Mix"][..], args].concat()).is_ok()
+    };
+    assert!(parses(&["--track", ID, "--track", "1123456789abcdef"]));
+    assert!(parses(&["--tracks-from", "songs.txt", "--rename", "Other"]));
+    assert!(parses(&["--add", ID, "--remove", "1123456789abcdef"]));
+    for refused in [
+        &["--track", ID, "--add", ID][..],
+        &["--tracks-from", "songs.txt", "--remove", ID],
+        &["--tracks-from", "songs.txt", "--track", ID],
+        &["--add", "12"],
+        // A saved snapshot only ever plans.
+        &["--add", ID, "--snapshot", "saved"],
+    ] {
+        assert!(!parses(refused), "{refused:?}");
+    }
+    assert!(parses(&["--add", ID, "--snapshot", "saved", "--dry-run"]));
 }
