@@ -55,6 +55,7 @@ use crate::{
 use music_protocol::catalogue::identity::{self, LibraryIdentity};
 use music_protocol::catalogue::mutation;
 use music_protocol::catalogue::removal::track_with_sync_id;
+use music_protocol::media::artwork::Cover;
 use music_protocol::protocol::session::{self, Session, StartedOperation};
 use music_protocol::protocol::transfer::{
     MAX_BOUNDED_OPS, METADATA, SIGNATURE, Transfer, is_staging_leftover,
@@ -774,6 +775,8 @@ pub(crate) enum Requests<'a> {
     /// The session makes or changes this playlist: as `None`, and the phone
     /// may ask for its cover.
     Playlist(u64),
+    /// The same with a cover to send when the phone asks for it.
+    PlaylistCover(u64, &'a Cover),
 }
 
 /// Connect, guard and sign one metadata-only `operation` against the exact
@@ -813,8 +816,16 @@ pub(crate) async fn send_metadata_only<T: StartedOperation>(
             current.library.library_id(),
             before.anchor(),
         )?;
-        let operations = operation_budget(state.guard_requests(), operation.len())?;
+        let mut operations = operation_budget(state.guard_requests(), operation.len())?;
         create_trace(send)?;
+        if let Requests::PlaylistCover(_, cover) = requests {
+            operations += 64 + 2 * cover.bytes.len().div_ceil(CHUNK as usize);
+            ensure!(
+                operations <= MAX_BOUNDED_OPS,
+                "playlist cover AFC allowance exceeds bound"
+            );
+            durable_write(send, "cover.jpg", &cover.bytes)?;
+        }
         Ok((state, session, operations))
     })();
     let (state, session_prepared, operations) = match prepared {
@@ -831,7 +842,9 @@ pub(crate) async fn send_metadata_only<T: StartedOperation>(
                 .collect::<Vec<_>>(),
         ),
         Requests::None => Ok(ancillary.metadata_without_tracks()),
-        Requests::Playlist(playlist) => Ok(ancillary.metadata_for_playlist(playlist)),
+        Requests::Playlist(playlist) | Requests::PlaylistCover(playlist, _) => {
+            Ok(ancillary.metadata_for_playlist(playlist))
+        }
     }
     .and_then(|policy| {
         policy.ensure_session(current.library.library_id(), before.anchor())?;
@@ -900,7 +913,19 @@ pub(crate) async fn send_metadata_only<T: StartedOperation>(
         session.stage_metadata(&mut afc, &started).await?;
         control.check()?;
         session.finish_metadata().await?;
-        session.wait_metadata_only_with_policy(&policy).await?;
+        match requests {
+            Requests::PlaylistCover(playlist, cover) => {
+                let asset = (playlist as i64).to_string();
+                if session.wait_playlist_cover(&policy, &asset).await? {
+                    send_cover(&mut afc, &asset, cover).await?;
+                    session.complete_artwork(&asset).await?;
+                    session.wait_finished().await?;
+                } else {
+                    tracing::warn!("the phone didn't ask for the playlist's cover");
+                }
+            }
+            _ => session.wait_metadata_only_with_policy(&policy).await?,
+        }
         Ok((
             ready,
             session.terminal_receipt_sha256()?,
@@ -911,6 +936,25 @@ pub(crate) async fn send_metadata_only<T: StartedOperation>(
     drop(session);
     drop(afc);
     Sent::Started(wire)
+}
+
+/// Put a playlist's cover where the phone fetches it from, as a song's.
+async fn send_cover(afc: &mut Transfer, asset: &str, cover: &Cover) -> Result<()> {
+    let stage = format!("{}/{asset}", super::native_insert::STAGING_ARTWORK);
+    super::native_insert::staging_folders(afc, true).await?;
+    afc.require_absent(&stage).await?;
+    let uploaded = afc
+        .write_new(
+            &stage,
+            &mut std::io::Cursor::new(&cover.bytes),
+            cover.bytes.len() as u64,
+        )
+        .await?;
+    ensure!(
+        uploaded == cover.sha256,
+        "playlist cover upload digest differs; partial stage retained"
+    );
+    Ok(())
 }
 
 /// Remove `tracks` in order, at most `batch_size` per session. Each batch is

@@ -58,6 +58,9 @@ pub struct PlaylistWrite {
     pub view: PlaylistView,
     /// Every member's `item_store.sync_id`, in order.
     pub tracks: Vec<u64>,
+    /// The number of the cover this session sends for it, which makes the
+    /// phone ask for the picture; None says nothing about a cover.
+    pub cover: Option<u32>,
 }
 
 /// A usable playlist name: nonempty, bounded, without control characters.
@@ -126,6 +129,10 @@ fn encode_for(identity: &CatalogIdentity, write: &PlaylistWrite, seconds: u64) -
         "the library's own playlist is never written"
     );
     let mut container = Dictionary::new();
+    if let Some(cover) = write.cover {
+        ensure!(cover != 0, "a cover's number is zero");
+        container.insert("artwork_cache_id".into(), u64::from(cover).into());
+    }
     container.insert("date_created".into(), date(write.created)?);
     container.insert("date_modified".into(), date(write.modified)?);
     container.insert("name".into(), write.name.as_str().into());
@@ -240,6 +247,14 @@ pub fn decode(bytes: &[u8]) -> Result<Decoded> {
             .map(|v| v.as_signed_integer().map(|v| v as u64))
             .collect::<Option<_>>()
             .context("a playlist member is not a signed 64-bit integer")?,
+        cover: container
+            .get("artwork_cache_id")
+            .map(|v| {
+                v.as_unsigned_integer()
+                    .and_then(|v| u32::try_from(v).ok())
+                    .context("playlist cover number")
+            })
+            .transpose()?,
     };
     let identity = CatalogIdentity {
         database: pid(database, "pid")?,
@@ -310,6 +325,7 @@ mod tests {
             created: 1_700_000_000,
             modified: 1_700_000_600,
             view: PlaylistView::NEW,
+            cover: None,
             tracks: vec![0xFFFF_FFFF_FFFF_FFFF, 7, 3],
         }
     }
@@ -369,6 +385,31 @@ mod tests {
             assert_eq!(decoded.revision, 13);
             assert_eq!(decoded.database_pid, identity().database);
         }
+    }
+
+    #[test]
+    fn a_cover_goes_by_its_number_and_comes_back() {
+        let with = PlaylistWrite {
+            cover: Some(1223),
+            ..write(false)
+        };
+        let bytes = encode_for(&identity(), &with, 1_700_000_601).unwrap();
+        let value = Value::from_reader(Cursor::new(&bytes)).unwrap();
+        let operation = value.as_dictionary().unwrap()["operations"]
+            .as_array()
+            .unwrap()[1]
+            .clone();
+        let container = &operation.as_dictionary().unwrap()["container"];
+        assert_eq!(
+            container.as_dictionary().unwrap()["artwork_cache_id"].as_unsigned_integer(),
+            Some(1223)
+        );
+        assert_eq!(decode(&bytes).unwrap().write, with);
+        let none = PlaylistWrite {
+            cover: Some(0),
+            ..write(false)
+        };
+        assert!(encode_for(&identity(), &none, 1).is_err());
     }
 
     #[test]

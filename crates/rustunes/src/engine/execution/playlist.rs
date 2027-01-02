@@ -18,6 +18,7 @@ use std::{
 use crate::engine::{
     execution::{
         metadata_batch::{self, Targets},
+        native_artwork,
         native_insert::{Control, durable_write},
         removal_batch::{self, Before},
         replace::ensure_no_unfinished_attempt,
@@ -30,6 +31,7 @@ use music_protocol::catalogue::{
     removal::{PhonePlaylist, Tables, phone_playlists, qualify_playlist_write},
     sqlite::Catalog,
 };
+use music_protocol::media::artwork::Cover;
 
 /// What is asked for. Songs are named by their number on the phone.
 #[derive(Clone, Debug)]
@@ -43,6 +45,8 @@ pub enum Change {
         playlist: String,
         rename: Option<String>,
         list: ListChange,
+        /// A cover comes along, so it is written even when nothing else changes.
+        cover: bool,
     },
 }
 
@@ -109,6 +113,7 @@ pub(crate) fn plan(tables: &Tables, change: &Change, number: u64, now: u64) -> R
                     modified: now,
                     view: PlaylistView::NEW,
                     tracks: tracks.clone(),
+                    cover: None,
                 }),
             }
         }
@@ -116,6 +121,7 @@ pub(crate) fn plan(tables: &Tables, change: &Change, number: u64, now: u64) -> R
             playlist,
             rename,
             list,
+            cover,
         } => {
             let found = find(&playlists, playlist)?.clone();
             if let Some(reason) = found.fixed {
@@ -136,7 +142,8 @@ pub(crate) fn plan(tables: &Tables, change: &Change, number: u64, now: u64) -> R
                 }
             };
             let name = rename.clone().unwrap_or_else(|| found.name.clone());
-            let write = (name != found.name || tracks != found.tracks).then_some(PlaylistWrite {
+            let changed = *cover || name != found.name || tracks != found.tracks;
+            let write = changed.then_some(PlaylistWrite {
                 playlist: found.playlist,
                 new: false,
                 name,
@@ -144,6 +151,7 @@ pub(crate) fn plan(tables: &Tables, change: &Change, number: u64, now: u64) -> R
                 modified: now,
                 view: found.view,
                 tracks,
+                cover: None,
             });
             if let Some(write) = &write {
                 // A song without a number can't be sent back, and leaving it
@@ -214,6 +222,8 @@ pub(crate) async fn list(
 
 pub struct Options<'a> {
     pub change: Change,
+    /// The picture the playlist gets. Its number is given just before sending.
+    pub cover: Option<&'a Cover>,
     /// Plan against this saved snapshot instead of the phone; dry runs only.
     pub snapshot: Option<&'a Path>,
     pub journal: Option<&'a Path>,
@@ -234,6 +244,8 @@ pub enum Outcome {
     Applied {
         playlist: u64,
         songs: usize,
+        /// The number the cover was sent under, as `playlist list` has it.
+        cover: Option<u32>,
     },
 }
 
@@ -302,14 +314,22 @@ pub(crate) async fn change(
     }
     let mut journal = resolved.writable(&identity)?;
     let mut attempt = 1;
-    let settled = loop {
-        let operation = operation(write, &before)?;
+    let (settled, cover) = loop {
+        let mut write = write.clone();
+        if o.cover.is_some() {
+            write.cover = Some(native_artwork::allocate_cache_id(
+                &before.current.catalog,
+                before.current.artwork_db.bytes(),
+                &journal,
+            )?);
+        }
+        let operation = operation(&write, &before)?;
         let result = metadata_batch::submit(
             &mut journal,
             &identity,
             &before,
             &operation,
-            Targets::Playlist(write.playlist),
+            Targets::Playlist(write.playlist, o.cover),
             None,
             o.host_name,
             &control,
@@ -346,7 +366,9 @@ pub(crate) async fn change(
                 before = fresh;
             }
             result => {
-                break result.with_context(|| format!("evidence: {}", directory.display()))?;
+                let settled =
+                    result.with_context(|| format!("evidence: {}", directory.display()))?;
+                break (settled, write.cover);
             }
         }
     };
@@ -360,6 +382,7 @@ pub(crate) async fn change(
     Ok(Outcome::Applied {
         playlist: write.playlist,
         songs: write.tracks.len(),
+        cover,
     })
 }
 

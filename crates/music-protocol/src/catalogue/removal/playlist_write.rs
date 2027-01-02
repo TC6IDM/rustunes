@@ -48,6 +48,8 @@ pub struct PhonePlaylist {
     pub view: PlaylistView,
     /// Whole seconds since 1970.
     pub created: u64,
+    /// The number of its own cover; None when the phone makes one of its songs'.
+    pub cover: Option<String>,
     /// Why a computer can't change it, in a sentence; None when it can.
     pub fixed: Option<&'static str>,
 }
@@ -80,6 +82,19 @@ pub fn phone_playlists(tables: &Tables) -> Result<Vec<PhonePlaylist>> {
                 typed::int(items, row, "position")?,
                 typed::int(items, row, "item_pid")?,
             ));
+    }
+    let mut covers = BTreeMap::new();
+    if let Some(tokens) = tables.get("artwork_token") {
+        for row in tokens.rows.keys() {
+            if typed::int(tokens, row, "entity_type")? == PLAYLIST_COVER {
+                let token = match &row[tokens.column("artwork_token")?] {
+                    Cell::Text(token) => token.clone(),
+                    Cell::Integer(token) => token.to_string(),
+                    other => anyhow::bail!("a playlist's cover has no number: {other:?}"),
+                };
+                covers.insert(typed::int(tokens, row, "entity_pid")?, token);
+            }
+        }
     }
     let mut found = Vec::new();
     for row in containers.rows.keys() {
@@ -120,6 +135,7 @@ pub fn phone_playlists(tables: &Tables) -> Result<Vec<PhonePlaylist>> {
                 .checked_add(EPOCH_2001)
                 .and_then(|at| at.try_into().ok())
                 .context("playlist creation date out of range")?,
+            cover: covers.remove(&pid),
             fixed,
         });
     }
@@ -150,6 +166,8 @@ pub struct PlaylistWriteReceipt {
     members: usize,
     /// The live revision before (an update) and after.
     revision: (Option<i64>, i64),
+    /// The playlist has a cover of its own after the session.
+    own_cover: bool,
     /// Columns of the playlist's own row that differ from before an update.
     changed_columns: Vec<String>,
     new_sort_name: bool,
@@ -280,9 +298,10 @@ pub fn verify_playlist_write(
     // Everything else, without the written playlist's own rows on both sides.
     let mut expected = before.clone();
     let members_before = take_own(&mut expected, pid)?;
-    let others = expected.clone();
     let mut observed = after.clone();
     take_own(&mut observed, pid)?;
+    let own_cover = take_cover(&mut expected, &mut observed, pid)?;
+    let others = expected.clone();
     let new_sort_name = take_sort_name(&mut expected, after, &write.name)?;
     let mut keep_local_evaluations =
         playlists::evaluate_untouched(&others, &observed, &mut expected, &[])?;
@@ -322,6 +341,7 @@ pub fn verify_playlist_write(
         members_before,
         members: items.len(),
         revision,
+        own_cover,
         changed_columns,
         new_sort_name,
         keep_local_evaluations,
@@ -472,6 +492,53 @@ fn take_own(tables: &mut Tables, pid: i64) -> Result<usize> {
         r[entity] != Cell::Integer(pid) || r[class] != Cell::Integer(playlists::CLASS)
     });
     Ok(members)
+}
+
+/// A playlist's `entity_type` in the cover tables.
+const PLAYLIST_COVER: i64 = 1;
+
+/// Take the playlist's own cover out on both sides: its registrations, and the
+/// pictures nothing but it uses. True when it has one after the session. Any
+/// other entity's cover stays in, and has to be as it was.
+fn take_cover(expected: &mut Tables, observed: &mut Tables, pid: i64) -> Result<bool> {
+    let mut tokens = BTreeSet::new();
+    let mut after = false;
+    for (tables, is_after) in [(&mut *expected, false), (&mut *observed, true)] {
+        for name in ["artwork_token", "best_artwork_token"] {
+            let Some(t) = tables.get_mut(name) else {
+                continue;
+            };
+            let (entity, kind) = (t.column("entity_pid")?, t.column("entity_type")?);
+            let token = match name {
+                "artwork_token" => Some(t.column("artwork_token")?),
+                _ => None,
+            };
+            t.rows.retain(|r, _| {
+                let own =
+                    r[entity] == Cell::Integer(pid) && r[kind] == Cell::Integer(PLAYLIST_COVER);
+                if let (true, Some(token)) = (own, token) {
+                    tokens.insert(r[token].clone());
+                    after |= is_after;
+                }
+                !own
+            });
+        }
+    }
+    for tables in [&*expected, &*observed] {
+        if let Some(t) = tables.get("artwork_token") {
+            let token = t.column("artwork_token")?;
+            for row in t.rows.keys() {
+                tokens.remove(&row[token]);
+            }
+        }
+    }
+    for tables in [expected, observed] {
+        if let Some(t) = tables.get_mut("artwork") {
+            let token = t.column("artwork_token")?;
+            t.rows.retain(|r, _| !tokens.contains(&r[token]));
+        }
+    }
+    Ok(after)
 }
 
 /// The playlist's rows in its own tables, as they are.

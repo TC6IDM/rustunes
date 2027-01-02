@@ -49,6 +49,7 @@ use crate::{
     },
 };
 use music_protocol::catalogue::sqlite::Track;
+use music_protocol::media::artwork::Cover;
 use music_protocol::protocol::session::StartedOperation;
 use music_protocol::protocol::trace::private_write;
 
@@ -163,9 +164,10 @@ pub(crate) async fn run(
 /// What a batch's session names: the tracks it edits, or the one playlist it
 /// writes (`execution::playlist`). The journal holds either as the batch's
 /// targets; the operation itself says which it is.
-pub(crate) enum Targets {
+pub(crate) enum Targets<'a> {
     Tracks(Vec<u64>),
-    Playlist(u64),
+    /// With the cover its operation names, if it names one.
+    Playlist(u64, Option<&'a Cover>),
 }
 
 /// Prepare, send and settle `operation`, which the caller planned on exactly
@@ -176,7 +178,7 @@ pub(crate) async fn submit(
     identity: &Identity,
     before: &Before,
     operation: &[u8],
-    targets: Targets,
+    targets: Targets<'_>,
     coordination: Option<CoordinationId>,
     host_name: &str,
     control: &Control,
@@ -194,10 +196,13 @@ pub(crate) async fn submit(
             let first = *tracks.first().context("the edit names no track")?;
             ("tracks", tracks, removal_batch::Requests::Refuse(first))
         }
-        Targets::Playlist(playlist) => (
+        Targets::Playlist(playlist, cover) => (
             "playlists",
             vec![playlist],
-            removal_batch::Requests::Playlist(playlist),
+            match cover {
+                Some(cover) => removal_batch::Requests::PlaylistCover(playlist, cover),
+                None => removal_batch::Requests::Playlist(playlist),
+            },
         ),
     };
     let input = serde_json::to_vec_pretty(&json!({

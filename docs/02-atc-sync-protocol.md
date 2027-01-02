@@ -1075,6 +1075,8 @@ During Linux sessions the phone asked for artwork (part 2) and Genius (part 4) o
 
 An iPhone on iOS 27.3 asked for three ordinary playlists too, in every session: `AssetType: Playlist`, the container's sync ID as `AssetID`, part 2 (the cover). Another program had put those playlists there. The same refusal applies, and only to part 2 of a playlist that is in the catalogue or that the session itself writes. Refusing the whole manifest instead left the session's own songs without audio, and each batch was taken out again. With the refusal, the same three songs went in at the first try, and the session that then made a playlist ended well too. Every older track and playlist was as before.
 
+**Sending a playlist's cover.** Observed on iOS 27.3 with one playlist: `update_playlist` with `artwork_cache_id` in `container` (a fresh number, allocated as for songs) makes the phone ask for `AssetType: Playlist`, the playlist's ID, part 2. The JPEG goes to `Airlock/Media/Artwork/<ID>` and one `FileComplete` with an empty `AssetPath` completes it, as for a song's cover. Afterwards `artwork_token` has the number with `entity_type` 1, `artwork_type` 5 and source 300, and the Music app shows the picture. OPEN: whether a later `update_playlist` without the number keeps the cover.
+
 ### 14.3 Interruption
 
 CONFIRMED observations from Linux sessions killed at chosen points. The effects on the database are in chapter 5. Protocol-visible rules:

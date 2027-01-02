@@ -168,6 +168,17 @@ fn a_playlist_is_declined_only_for_its_cover_and_only_when_known() {
 }
 
 #[test]
+fn a_song_never_passes_for_the_playlist_being_written() {
+    let snapshot = synthetic("id", 28);
+    let session = snapshot.metadata_for_playlist(999);
+    assert!(
+        session
+            .validate_manifest(&manifest(&[("999", 4)]), 2)
+            .is_err()
+    );
+}
+
+#[test]
 fn a_new_playlists_own_cover_is_declined_in_its_own_session_only() {
     let snapshot = synthetic("id", 28);
     let asked = with_playlist(with_playlist(manifest(&[]), "-11", 2), "4242", 2);

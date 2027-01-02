@@ -262,7 +262,8 @@ impl EligibleSnapshot {
 
     /// Metadata-only session that makes or changes one playlist: as
     /// `metadata_without_tracks`, and the phone may ask for that playlist's
-    /// cover too. It has none to send, so that is declined like the others'.
+    /// cover too. A session without one declines it like the others'; one with
+    /// it answers (`Session::wait_playlist_cover`).
     pub fn metadata_for_playlist(&self, playlist: u64) -> MetadataPolicy<'_> {
         AssetPolicy {
             new_playlist: Some(playlist),
@@ -484,6 +485,10 @@ impl<const OWN_PART: u64> AssetPolicy<'_, OWN_PART> {
             let variant = child(asset, "Variant")?;
             exact_keys(variant, &["AssetParts"])?;
             let part = number(variant, "AssetParts")?;
+            ensure!(
+                kind == "Playlist" || self.new_playlist != Some(pid),
+                "a song has the identity of the playlist being written"
+            );
             if kind == "Playlist" {
                 // The cover of a playlist another program made: a real phone
                 // asked for three of them beside three new songs, and refusing

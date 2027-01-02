@@ -76,6 +76,7 @@ fn new_playlist() -> PlaylistWrite {
         created: 1_700_000_000,
         modified: 1_700_000_000,
         view: PlaylistView::NEW,
+        cover: None,
         tracks: vec![1003, 1001],
     }
 }
@@ -134,6 +135,35 @@ fn an_update_is_verified_and_says_what_the_phone_changed() {
     assert_eq!((receipt.members_before, receipt.members), (2, 3));
     assert_eq!(receipt.revision, (Some(5), 9));
     assert_eq!(receipt.changed_columns, ["date_modified", "name"]);
+}
+
+/// Playlist 95 with its own cover, as a real phone stored it.
+const COVERED: &str = "INSERT INTO artwork_token(entity_pid,artwork_token,artwork_source_type,artwork_type,entity_type,artwork_variant_type)VALUES(95,'1223',300,5,1,0);
+    INSERT INTO artwork(artwork_token,artwork_source_type,relative_path,artwork_type,artwork_variant_type)VALUES('1223',300,'29/7b',5,0);";
+
+#[test]
+fn a_cover_of_its_own_comes_along_and_nobody_elses_changes() {
+    let write = PlaylistWrite {
+        cover: Some(1223),
+        ..new_playlist()
+    };
+    let receipt = verify(&Pair::new(&[CREATED, SESSION, COVERED]), &write).unwrap();
+    assert!(receipt.own_cover);
+    // The phone may not ask for it: the playlist is right, only without one.
+    assert!(
+        !verify(&Pair::new(&[CREATED, SESSION]), &write)
+            .unwrap()
+            .own_cover
+    );
+    for other in [
+        "INSERT INTO artwork_token(entity_pid,artwork_token,artwork_source_type,artwork_type,entity_type,artwork_variant_type)VALUES(89,'1224',300,5,1,0);",
+        "INSERT INTO artwork(artwork_token,artwork_source_type,relative_path,artwork_type,artwork_variant_type)VALUES('1224',300,'29/7c',5,0);",
+        // A song with the same picture: then it isn't the playlist's alone.
+        "INSERT INTO artwork_token(entity_pid,artwork_token,artwork_source_type,artwork_type,entity_type,artwork_variant_type)VALUES(1,'1223',300,1,0,0);",
+    ] {
+        let text = refusal(&[CREATED, SESSION, COVERED, other], &write);
+        assert!(text.contains("unmodelled"), "{other}: {text}");
+    }
 }
 
 #[test]
