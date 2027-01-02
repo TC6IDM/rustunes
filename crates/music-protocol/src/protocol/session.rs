@@ -882,10 +882,30 @@ impl Session {
         self.wait_refusing_own_asset(policy.refusal()).await
     }
 
+    /// Wait after a playlist's metadata, which named a cover, until the phone
+    /// asks for that cover (true: upload it, then `complete_artwork`), or ends
+    /// the session without asking (false). Other requests are declined, after
+    /// the cover when there is one.
+    pub async fn wait_playlist_cover(
+        &mut self,
+        policy: &super::ancillary::MetadataPolicy<'_>,
+        playlist: &str,
+    ) -> Result<bool> {
+        self.wait_metadata_requests(policy, Some(playlist)).await
+    }
+
     async fn wait_refusing_own_asset(
         &mut self,
         policy: &super::ancillary::MetadataPolicy<'_>,
     ) -> Result<()> {
+        self.wait_metadata_requests(policy, None).await.map(|_| ())
+    }
+
+    async fn wait_metadata_requests(
+        &mut self,
+        policy: &super::ancillary::MetadataPolicy<'_>,
+        cover: Option<&str>,
+    ) -> Result<bool> {
         ensure!(
             self.phase == Phase::MetadataSent,
             "metadata-only wait outside metadata state"
@@ -913,15 +933,23 @@ impl Session {
                         child(root, "Params")?;
                     }
                     self.phase = Phase::Finished;
-                    return Ok(());
+                    return Ok(false);
                 }
                 "AssetManifest" => {
                     ensure!(
                         !manifest_seen,
                         "repeated metadata-only manifest; no further sends"
                     );
-                    let ancillary = policy.validate_manifest(&value, 2)?;
+                    let mut ancillary = policy.validate_manifest(&value, 2)?;
                     manifest_seen = true;
+                    if let Some(own) =
+                        cover.and_then(|cover| ancillary.iter().position(|id| id == cover))
+                    {
+                        self.assets = vec![ancillary.remove(own)];
+                        self.ancillary = ancillary;
+                        self.phase = Phase::AssetRequested(AssetPart::Artwork);
+                        return Ok(true);
+                    }
                     self.decline_ancillary(ancillary).await?;
                 }
                 "Progress" | "SyncAllowed" | "InstalledAssets" | "AssetMetrics" => {

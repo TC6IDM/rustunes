@@ -20,3 +20,4 @@ pub(crate) mod replace;
 pub(crate) mod run_journal;
 pub(crate) mod settle;
 pub(crate) mod sync;
+pub(crate) mod track_cover;

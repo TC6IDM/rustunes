@@ -19,6 +19,7 @@ mod replace;
 mod source_inspection;
 pub(crate) mod source_scan;
 mod source_validation;
+mod track_cover;
 use crate::engine;
 use crate::engine::execution::device;
 use crate::engine::planning::additive;
@@ -123,6 +124,8 @@ enum MetadataCommand {
         #[arg(long)]
         output: Option<PathBuf>,
     },
+    /// Give a song on the phone another cover without sending the song again, so it keeps its plays.
+    Cover(track_cover::Request),
     /// Edit a track's fields on the phone in one verified native session.
     Set {
         #[arg(value_parser = library_view::parse_id)]
@@ -342,6 +345,9 @@ enum Command {
         /// New tracks, with their covers, per native session, as for sync.
         #[arg(long, default_value_t = DEFAULT_BATCH, value_parser = clap::value_parser!(u64).range(1..=MAX_BATCH))]
         batch_size: u64,
+        /// Each new song keeps its own cover, also when its album on the phone shows another image: the album then shows that cover. Without it such a song goes without a cover.
+        #[arg(long)]
+        song_covers: bool,
         /// Send the files in subfolders too; without it only the files directly in the directory are sent.
         #[arg(long)]
         recursive: bool,
@@ -918,6 +924,9 @@ fn run_state(command: &Command) -> Option<PathBuf> {
         | Command::Metadata {
             action: MetadataCommand::Set { state_dir, .. },
         } => state_dir.clone(),
+        Command::Metadata {
+            action: MetadataCommand::Cover(request),
+        } => request.state_dir.clone(),
         Command::Playlist { action } => action.state_dir().map(std::path::Path::to_path_buf),
         Command::Prune { options, .. }
         | Command::Delete { options, .. }
@@ -1056,7 +1065,7 @@ fn reaches_phone(command: &Command) -> bool {
     matches!(
         command,
         Command::Metadata {
-            action: MetadataCommand::Set { .. },
+            action: MetadataCommand::Set { .. } | MetadataCommand::Cover(_),
         } | Command::Prune { .. }
             | Command::Delete { .. }
             | Command::Clear { .. }
@@ -1469,6 +1478,7 @@ async fn dispatch(
                     dry_run,
                     seconds,
                     add_only: false,
+                    song_covers: false,
                     batch_size: batch_size as usize,
                     plan_options: &plan_options,
                     pinned: None,
@@ -1500,6 +1510,7 @@ async fn dispatch(
             host_name,
             seconds,
             batch_size,
+            song_covers,
             recursive,
             include,
             exclude,
@@ -1531,6 +1542,7 @@ async fn dispatch(
                     dry_run,
                     seconds,
                     add_only: true,
+                    song_covers,
                     batch_size: batch_size as usize,
                     plan_options: &plan_options,
                     pinned: None,
@@ -1695,6 +1707,13 @@ async fn dispatch(
                 yes,
             };
             if !engine.scope(metadata_set::run(request, engine)).await? {
+                return Ok(ExitCode::from(3));
+            }
+        }
+        Command::Metadata {
+            action: MetadataCommand::Cover(request),
+        } => {
+            if !engine.scope(track_cover::run(request, engine)).await? {
                 return Ok(ExitCode::from(3));
             }
         }

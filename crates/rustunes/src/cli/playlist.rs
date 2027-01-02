@@ -2,6 +2,7 @@
 use crate::engine::execution::playlist::{self, Change, ListChange, Options, Outcome, Plan};
 use anyhow::{Context, Result, ensure};
 use clap::{Args, Subcommand};
+use music_protocol::media::artwork::{self, Cover};
 use serde_json::json;
 use std::{
     io::{IsTerminal, Write},
@@ -30,6 +31,9 @@ pub(super) enum PlaylistCommand {
         name: String,
         #[command(flatten)]
         songs: Songs,
+        /// Give it this picture (JPEG, PNG, GIF or BMP) as its cover.
+        #[arg(long)]
+        cover: Option<PathBuf>,
         #[command(flatten)]
         session: SessionOptions,
     },
@@ -48,9 +52,28 @@ pub(super) enum PlaylistCommand {
         /// Give the playlist this name.
         #[arg(long)]
         rename: Option<String>,
+        /// Give it this picture (JPEG, PNG, GIF or BMP) as its cover.
+        #[arg(long)]
+        cover: Option<PathBuf>,
         #[command(flatten)]
         session: SessionOptions,
     },
+}
+
+/// The picture for a playlist's or a song's cover.
+pub(super) fn read_cover(path: &Path) -> Result<Cover> {
+    const MOST: u64 = 8 << 20;
+    let context = || format!("can't use the cover {}", path.display());
+    let size = std::fs::metadata(path).with_context(context)?.len();
+    ensure!(size <= MOST, "the cover {} is over 8 MB", path.display());
+    let image = std::fs::read(path).with_context(context)?;
+    let cover = artwork::sent_cover(&image, artwork::MP4_CHECKSUM_HEADER).with_context(context)?;
+    ensure!(
+        cover.bytes.starts_with(&[0xff, 0xd8]) && cover.bytes.ends_with(&[0xff, 0xd9]),
+        "the cover {} isn't a complete JPEG, PNG, GIF or BMP",
+        path.display()
+    );
+    Ok(cover)
 }
 
 /// The complete list, in order.
@@ -142,20 +165,26 @@ async fn run_command(command: PlaylistCommand, engine: &crate::engine::Engine) -
         .map(Path::to_path_buf)
         .map(Ok)
         .unwrap_or_else(super::default_state_directory)?;
-    let (change, session) = match command {
+    let (change, cover, session) = match command {
         PlaylistCommand::List {
             snapshot,
             json,
             seconds,
             ..
         } => {
-            let found =
+            let (catalog, found) =
                 playlist::list(snapshot.as_deref(), &state, &engine.control(seconds)).await?;
-            let document = json!({"playlists": found.iter().map(|p| json!({
+            let songs: Vec<_> = catalog
+                .tracks()
+                .iter()
+                .map(|t| super::library_view::track_json(&catalog, t))
+                .collect();
+            let document = json!({"covers": true, "song_covers": true, "tracks": songs, "playlists": found.iter().map(|p| json!({
                 "playlist_id": id(p.playlist),
                 "name": p.name,
                 "songs": p.tracks.len(),
                 "track_ids": p.tracks.iter().map(|t| id(*t)).collect::<Vec<_>>(),
+                "cover": p.cover,
                 "can_change": p.fixed.is_none(),
                 "reason": p.fixed,
             })).collect::<Vec<_>>()});
@@ -180,6 +209,7 @@ async fn run_command(command: PlaylistCommand, engine: &crate::engine::Engine) -
         PlaylistCommand::Create {
             name,
             songs,
+            cover,
             session,
         } => {
             let tracks = songs.read()?;
@@ -187,7 +217,11 @@ async fn run_command(command: PlaylistCommand, engine: &crate::engine::Engine) -
                 !tracks.is_empty(),
                 "a new playlist needs songs: give --track or --tracks-from"
             );
-            (Change::Create { name, tracks }, session)
+            (
+                Change::Create { name, tracks },
+                cover.as_deref().map(read_cover).transpose()?,
+                session,
+            )
         }
         PlaylistCommand::Update {
             playlist,
@@ -195,15 +229,17 @@ async fn run_command(command: PlaylistCommand, engine: &crate::engine::Engine) -
             add,
             remove,
             rename,
+            cover,
             session,
         } => {
+            let cover = cover.as_deref().map(read_cover).transpose()?;
             let tracks = songs.read()?;
             let list = if !tracks.is_empty() {
                 ListChange::Replace(tracks)
             } else if add.is_empty() && remove.is_empty() {
                 ensure!(
-                    rename.is_some(),
-                    "say what to change: --track or --tracks-from, --add, --remove or --rename"
+                    rename.is_some() || cover.is_some(),
+                    "say what to change: --track or --tracks-from, --add, --remove, --rename or --cover"
                 );
                 ListChange::Keep
             } else {
@@ -214,7 +250,9 @@ async fn run_command(command: PlaylistCommand, engine: &crate::engine::Engine) -
                     playlist,
                     rename,
                     list,
+                    cover: cover.is_some(),
                 },
+                cover,
                 session,
             )
         }
@@ -223,6 +261,7 @@ async fn run_command(command: PlaylistCommand, engine: &crate::engine::Engine) -
     let outcome = playlist::change(
         Options {
             change,
+            cover: cover.as_ref(),
             snapshot: session.snapshot.as_deref(),
             journal: session.journal.as_deref(),
             state: &state,
@@ -246,13 +285,17 @@ async fn run_command(command: PlaylistCommand, engine: &crate::engine::Engine) -
     };
     if super::machine::enabled() {
         super::machine::outcome(name);
-        let (playlist, songs) = match &outcome {
-            Outcome::Applied { playlist, songs } => (Some(id(*playlist)), *songs),
-            _ => (None, 0),
+        let (playlist, songs, cover) = match &outcome {
+            Outcome::Applied {
+                playlist,
+                songs,
+                cover,
+            } => (Some(id(*playlist)), *songs, cover.map(|c| c.to_string())),
+            _ => (None, 0, None),
         };
         super::machine::report(
             "playlist_write",
-            &json!({"outcome": name, "playlist_id": playlist, "songs": songs, "message": line}),
+            &json!({"outcome": name, "playlist_id": playlist, "songs": songs, "cover": cover, "message": line}),
         )?;
     } else {
         println!("{line}");

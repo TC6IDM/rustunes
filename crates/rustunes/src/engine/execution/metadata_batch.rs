@@ -23,8 +23,11 @@ use std::{
 };
 
 use music_protocol::catalogue::{
+    artwork_update,
+    artwork_verification::{self, Listening},
     metadata_edit::{self, Envelope, TrackUpdate},
     playlist_edit, removal,
+    sqlite::Catalog,
 };
 
 use crate::{
@@ -49,6 +52,7 @@ use crate::{
     },
 };
 use music_protocol::catalogue::sqlite::Track;
+use music_protocol::media::artwork::Cover;
 use music_protocol::protocol::session::StartedOperation;
 use music_protocol::protocol::trace::private_write;
 
@@ -160,12 +164,15 @@ pub(crate) async fn run(
     .await
 }
 
-/// What a batch's session names: the tracks it edits, or the one playlist it
-/// writes (`execution::playlist`). The journal holds either as the batch's
+/// What a batch's session names: the tracks it edits, the one whose cover it
+/// sends, or the one playlist it writes (`execution::playlist`). The journal holds either as the batch's
 /// targets; the operation itself says which it is.
-pub(crate) enum Targets {
+pub(crate) enum Targets<'a> {
     Tracks(Vec<u64>),
-    Playlist(u64),
+    /// With the cover its operation names, if it names one.
+    Playlist(u64, Option<&'a Cover>),
+    /// One track's cover and nothing else (`execution::track_cover`).
+    TrackCover(u64, &'a Cover),
 }
 
 /// Prepare, send and settle `operation`, which the caller planned on exactly
@@ -176,7 +183,7 @@ pub(crate) async fn submit(
     identity: &Identity,
     before: &Before,
     operation: &[u8],
-    targets: Targets,
+    targets: Targets<'_>,
     coordination: Option<CoordinationId>,
     host_name: &str,
     control: &Control,
@@ -194,7 +201,19 @@ pub(crate) async fn submit(
             let first = *tracks.first().context("the edit names no track")?;
             ("tracks", tracks, removal_batch::Requests::Refuse(first))
         }
-        Targets::Playlist(playlist) => ("playlists", vec![playlist], removal_batch::Requests::None),
+        Targets::TrackCover(track, cover) => (
+            "tracks",
+            vec![track],
+            removal_batch::Requests::TrackCover(track, cover),
+        ),
+        Targets::Playlist(playlist, cover) => (
+            "playlists",
+            vec![playlist],
+            match cover {
+                Some(cover) => removal_batch::Requests::PlaylistCover(playlist, cover),
+                None => removal_batch::Requests::Playlist(playlist),
+            },
+        ),
     };
     let input = serde_json::to_vec_pretty(&json!({
         "schema":"rustunes.metadata-batch-input",
@@ -317,6 +336,7 @@ pub(crate) async fn settle(
         .then(|| playlist_edit::decode(&batch.operation))
         .transpose()?
         .map(|decoded| decoded.write);
+    let cover = artwork_update::decode(&batch.operation);
     let anchor = after.catalog.persisted_media_anchor();
     let targets: BTreeSet<u64> = batch.tracks.iter().copied().collect();
     if anchor == batch.base_anchor {
@@ -341,6 +361,12 @@ pub(crate) async fn settle(
                 );
                 return Ok(());
             }
+            let covers = |s: &Snapshot| s.catalog.artwork().track_cache_ids().clone();
+            ensure!(
+                cover.is_none() || covers(&before) == covers(&after),
+                "the anchor did not move but a cover changed; batch {} stays Started",
+                batch.id.as_i64()
+            );
             ensure!(
                 targets_unchanged(&kept(&before), &kept(&after), window),
                 "the anchor did not move but a target changed; batch {} stays Started",
@@ -378,6 +404,7 @@ pub(crate) async fn settle(
             updated: 0,
         });
     }
+    let catalogs = (&before, &after);
     let (receipt, taken) = window
         .check(|window| {
             let (before, after) = (&before_sql.tables, &after_sql.tables);
@@ -398,6 +425,9 @@ pub(crate) async fn settle(
                     },
                 )?;
                 return Ok((serde_json::to_value(receipt)?, 1));
+            }
+            if let Some((track, cache)) = cover {
+                return verify_cover(&catalogs.0.catalog, &catalogs.1.catalog, track, cache, window);
             }
             let receipt = match window {
                 Window::SameRun => metadata_edit_sql::verify(
@@ -443,6 +473,36 @@ pub(crate) async fn settle(
         evidence: run,
         updated,
     })
+}
+
+/// A track's cover: the track names it, the phone made its image, and nothing
+/// else changed. When the session ended before the picture was over, the
+/// track names a cover without an image: that is settled too, with nothing
+/// updated, so that the cover can be sent again.
+fn verify_cover(
+    before: &Catalog,
+    after: &Catalog,
+    track: u64,
+    cache: u32,
+    window: Window,
+) -> Result<(serde_json::Value, usize)> {
+    let later: Option<Listening<'_>> = match window {
+        Window::SameRun => None,
+        Window::LaterRun => Some(&between_runs::catalogue_listening),
+    };
+    if !after.artwork().cached_ids().contains(&cache) {
+        artwork_verification::verify_without_image(before, after, track, cache, later)?;
+        return Ok((json!({"cover_id":cache,"image_arrived":false}), 0));
+    }
+    let receipt = match later {
+        None => {
+            artwork_verification::verify_independent_representative(before, after, track, cache)
+        }
+        Some(listening) => artwork_verification::verify_independent_representative_after_listening(
+            before, after, track, cache, listening,
+        ),
+    }?;
+    Ok((serde_json::to_value(receipt)?, 1))
 }
 
 /// Whether the targets' catalogue rows are as before: exactly within the

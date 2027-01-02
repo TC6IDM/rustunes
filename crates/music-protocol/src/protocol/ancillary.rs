@@ -4,7 +4,8 @@
 //!
 //! Every policy assumes the host has no foreign artwork to send and that Genius
 //! is disabled: a foreign track's request for artwork alone (part 2) or Genius
-//! alone (part 4) is declined, and any other foreign request refuses.
+//! alone (part 4) is declined, as is the cover of a playlist already there, and
+//! any other foreign request refuses.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -76,6 +77,9 @@ pub struct EligibleSnapshot {
     library_id: String,
     occupied: BTreeSet<u64>,
     tracks: BTreeMap<u64, Option<u32>>,
+    /// The playlists already there. The phone asks for the covers of those a
+    /// host made, in any session that transfers.
+    playlists: BTreeSet<u64>,
 }
 
 impl EligibleSnapshot {
@@ -100,6 +104,7 @@ impl EligibleSnapshot {
             library_id: identity.library_id().to_owned(),
             occupied: catalog.represented_sync_ids().clone(),
             tracks,
+            playlists: catalog.playlist_sync_ids().clone(),
         }
     }
 
@@ -122,6 +127,7 @@ impl EligibleSnapshot {
             own: vec![own_asset_id.to_owned()],
             own_request_profile: OwnRequestProfile::SinglePart,
             declared: Vec::new(),
+            new_playlist: None,
         })
     }
 
@@ -147,6 +153,7 @@ impl EligibleSnapshot {
             own: own_asset_ids.to_vec(),
             own_request_profile: OwnRequestProfile::SinglePart,
             declared: Vec::new(),
+            new_playlist: None,
         })
     }
 
@@ -194,6 +201,7 @@ impl EligibleSnapshot {
             own: vec![own_asset_id.to_owned()],
             own_request_profile: OwnRequestProfile::Declared,
             declared: vec![2],
+            new_playlist: None,
         })
     }
 
@@ -210,6 +218,7 @@ impl EligibleSnapshot {
             own: vec![target.to_owned()],
             own_request_profile: OwnRequestProfile::SinglePart,
             declared: Vec::new(),
+            new_playlist: None,
         })
     }
 
@@ -234,6 +243,7 @@ impl EligibleSnapshot {
             own: targets.to_vec(),
             own_request_profile: OwnRequestProfile::SinglePart,
             declared: Vec::new(),
+            new_playlist: None,
         })
     }
 
@@ -246,6 +256,18 @@ impl EligibleSnapshot {
             own: Vec::new(),
             own_request_profile: OwnRequestProfile::SinglePart,
             declared: Vec::new(),
+            new_playlist: None,
+        }
+    }
+
+    /// Metadata-only session that makes or changes one playlist: as
+    /// `metadata_without_tracks`, and the phone may ask for that playlist's
+    /// cover too. A session without one declines it like the others'; one with
+    /// it answers (`Session::wait_playlist_cover`).
+    pub fn metadata_for_playlist(&self, playlist: u64) -> MetadataPolicy<'_> {
+        AssetPolicy {
+            new_playlist: Some(playlist),
+            ..self.metadata_without_tracks()
         }
     }
 
@@ -354,6 +376,7 @@ impl EligibleSnapshot {
                 own: vec![own_asset_id.to_owned()],
                 own_request_profile: OwnRequestProfile::AudioWithDisabledGenius,
                 declared: Vec::new(),
+                new_playlist: None,
             },
         })
     }
@@ -382,6 +405,9 @@ pub struct AssetPolicy<'a, const OWN_PART: u64> {
     own_request_profile: OwnRequestProfile,
     /// The part mask of each `own` identity, for the Declared profile only.
     declared: Vec<u64>,
+    /// The playlist this session itself writes, which a snapshot taken before
+    /// it can't know.
+    new_playlist: Option<u64>,
 }
 
 impl AssetPolicy<'_, 1> {
@@ -447,17 +473,41 @@ impl<const OWN_PART: u64> AssetPolicy<'_, OWN_PART> {
         for asset in assets {
             let asset = dictionary(asset)?;
             exact_keys(asset, &["AssetID", "AssetType", "IsDownload", "Variant"])?;
+            let kind = text(asset, "AssetType")?;
             ensure!(
-                text(asset, "AssetType")? == "Music"
+                matches!(kind, "Music" | "Playlist")
                     && asset["IsDownload"].as_boolean() == Some(true),
                 "unsupported asset class/direction"
             );
             let id = text(asset, "AssetID")?;
             let pid = asset_pid(id)?;
-            ensure!(seen.insert(pid), "duplicate manifest track identity");
+            ensure!(seen.insert((kind, pid)), "duplicate manifest identity");
             let variant = child(asset, "Variant")?;
             exact_keys(variant, &["AssetParts"])?;
             let part = number(variant, "AssetParts")?;
+            ensure!(
+                kind == "Playlist" || self.new_playlist != Some(pid),
+                "a song has the identity of the playlist being written"
+            );
+            if kind == "Playlist" {
+                // The cover of a playlist another program made: a real phone
+                // asked for three of them beside three new songs, and refusing
+                // the whole manifest left those songs without audio. Nothing
+                // but a cover, and only of a playlist that is known. An answer
+                // names an asset by its number alone, so one that is also a
+                // song of this session could fail that song.
+                ensure!(part == 2, "a playlist is asked for more than its cover");
+                ensure!(
+                    self.snapshot.playlists.contains(&pid) || self.new_playlist == Some(pid),
+                    "the cover of a playlist that isn't known is asked for"
+                );
+                ensure!(
+                    !self.own.iter().any(|own| own == id),
+                    "a playlist has the identity of an own asset"
+                );
+                declined.push(id.to_owned());
+                continue;
+            }
             if self.own.iter().any(|own| own == id) {
                 ensure!(
                     OWN_PART != 0,

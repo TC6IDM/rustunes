@@ -44,6 +44,7 @@ fn update(playlist: &str, list: ListChange) -> Change {
         playlist: playlist.into(),
         rename: None,
         list,
+        cover: false,
     }
 }
 fn edit(add: &[u64], remove: &[u64]) -> ListChange {

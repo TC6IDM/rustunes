@@ -177,7 +177,7 @@ fn matches(track: &Track, filter: &Filter) -> bool {
         })
 }
 
-fn track_json(catalog: &Catalog, track: &Track) -> Value {
+pub(super) fn track_json(catalog: &Catalog, track: &Track) -> Value {
     let m = &track.metadata;
     json!({"id":format!("{:016x}",track.sync_id),"album_id":format!("{:016x}",track.album_sync_id),
         "artist_id":format!("{:016x}",track.artist_sync_id),"title":m.title,

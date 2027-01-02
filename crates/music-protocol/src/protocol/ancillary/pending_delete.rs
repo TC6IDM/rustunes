@@ -30,6 +30,7 @@ impl EligibleSnapshot {
                 own: vec![deletion.target_asset_id()],
                 own_request_profile: OwnRequestProfile::SinglePart,
                 declared: Vec::new(),
+                new_playlist: None,
             },
         })
     }
