@@ -2197,7 +2197,7 @@ mod tests {
                 "-video_size",
                 &format!("{width}x{height}"),
                 "-i",
-                "/proc/self/fd/0",
+                music_protocol::media::FFMPEG_STDIN,
                 "-frames:v",
                 "1",
                 "-threads",

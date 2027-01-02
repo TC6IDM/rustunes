@@ -374,7 +374,7 @@ pub(crate) fn deleted_on_phone(
 /// bindings were dropped.
 pub(crate) fn forget_deleted(
     saved: &snapshot::Snapshot,
-    current: &Journal,
+    current: Journal,
     found: Found,
     target: &Path,
     control: &Control,
@@ -384,8 +384,11 @@ pub(crate) fn forget_deleted(
     // Without the run history that names some sources, the ones the
     // journal itself records.
     let attributed =
-        crate::engine::planning::additive::source_paths(current, &identity, control).ok();
+        crate::engine::planning::additive::source_paths(&current, &identity, control).ok();
     let pulled = kept(&found.prior, &held, attributed.as_ref());
+    // `target` may be where it is, and Windows moves no directory that has an
+    // open file in it.
+    drop(current);
     write(
         target,
         &identity,
