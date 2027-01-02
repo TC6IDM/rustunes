@@ -138,6 +138,7 @@ jobs:
           export PATH="$PATH:/c/ProgramData/chocolatey/bin" TMPDIR=/tmp
           sed -i 's/noacl/acl/' /etc/fstab
           umask 077
+          ./cygwin/again.sh test --workspace --locked --no-run
           cargo test --workspace --locked --no-fail-fast
 
   release:

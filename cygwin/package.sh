@@ -6,7 +6,7 @@ cd "$(dirname "$0")/.."
 out=${1:?a new directory}
 mkdir -p "$out"/{usr/bin,etc,tmp,licenses}
 out=$(cd "$out" && pwd)
-cargo build --release --locked -p rustunes
+./cygwin/again.sh build --release --locked -p rustunes
 cp target/release/rustunes.exe "$out/usr/bin/"
 strip "$out/usr/bin/rustunes.exe"
 cp /usr/bin/msys-2.0.dll /usr/bin/msys-gcc_s-seh-1.dll "$out/usr/bin/"
