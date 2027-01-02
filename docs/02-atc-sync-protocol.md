@@ -739,6 +739,8 @@ operations:
 
 The constructor shares the insert path with an existing PID. Triggers in the host: change codes `tdpd` and `atmp` (AMP `0x14046a25f`, `0x140469e13`). The host builds a candidate dictionary, compares it with the cached copy using `CFEqual`, and logs `skipping update_playlist operation` when equal (`0x46a3c2-0x46a450`). INFERRED uses are rename, reorder and membership change. None was tested on a phone.
 
+`rustunes playlist update` sends it with an existing PID, the complete ordered list, and the name, dates and view settings the phone holds. OBSERVED from another host: CopyTrans Manager sent an `update_playlist` with the complete ordered list for a playlist it had made, and the phone then held exactly those songs in that order. One with an empty list was sent too, for a playlist that was already empty. What the phone writes row by row was not captured, so the result is checked more loosely in one place only: the written playlist's own `container` columns may change, and the receipt lists which did. Its name, members, order and count must be the ones sent, and every other row the phone's, as after `insert_playlist`.
+
 ### 10.3 delete_playlist
 
 CONFIRMED.

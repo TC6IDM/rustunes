@@ -13,6 +13,7 @@ pub(crate) mod leftover_files;
 pub(crate) mod metadata_batch;
 pub(crate) mod native_artwork;
 pub(crate) mod native_insert;
+pub(crate) mod playlist;
 pub(crate) mod pull;
 pub(crate) mod removal_batch;
 pub(crate) mod replace;

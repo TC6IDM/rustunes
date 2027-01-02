@@ -32,6 +32,13 @@ pub use crate::protocol::transfer::hex;
 pub const DB_CAP: u64 = super::MAX_DATABASE_BYTES;
 pub const WAL_CAP: u64 = super::MAX_WAL_BYTES;
 const ENCODED_CAP: usize = 64 << 20;
+/// Rows of one table, of all tables, and their cells. A phone synced for years
+/// keeps a revision row for every entity it ever held: one with 326 songs had
+/// 143,230 rows in entity_revision, and 50,000 a table refused it. ENCODED_CAP
+/// is what bounds the memory.
+const TABLE_ROWS_CAP: usize = 1_000_000;
+const ROWS_CAP: usize = 1_200_000;
+const CELLS_CAP: usize = 8_000_000;
 /// `Snapshot::layout_hash` of the 45 tables observed on iOS 27.0.1 and 27.2,
 /// in a database migrated from an older iOS.
 pub const LAYOUT_SHA256: &str = "282f0a1114d01c831e691f47b5071743f530936c81efb3d98c891992dfecdab3";
@@ -776,7 +783,7 @@ fn analyze_copies(
             total += 1;
             cells += columns.len();
             ensure!(
-                count <= 50_000 && total <= 200_000 && cells <= 2_000_000,
+                count <= TABLE_ROWS_CAP && total <= ROWS_CAP && cells <= CELLS_CAP,
                 "SQL row/cell count exceeds bound"
             );
             let row: Row = (0..columns.len())

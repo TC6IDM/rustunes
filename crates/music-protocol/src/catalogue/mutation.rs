@@ -94,7 +94,7 @@ pub fn delete_playlists(
     prepare_playlists(catalog_identity(catalog), containers, timestamp)
 }
 
-fn prepare_playlists(
+pub(super) fn prepare_playlists(
     catalog: CatalogIdentity,
     containers: &[u64],
     timestamp: SystemTime,
@@ -233,7 +233,7 @@ fn prepare_many(
     envelope(revision, timestamp, operations)
 }
 
-fn db_info_update(catalog: &CatalogIdentity) -> Value {
+pub(super) fn db_info_update(catalog: &CatalogIdentity) -> Value {
     let mut db_info = Dictionary::new();
     db_info.insert(
         "primary_container_pid".into(),
@@ -246,7 +246,11 @@ fn db_info_update(catalog: &CatalogIdentity) -> Value {
     Value::Dictionary(db_update)
 }
 
-fn envelope(revision: u32, timestamp: SystemTime, operations: Vec<Value>) -> Result<Vec<u8>> {
+pub(super) fn envelope(
+    revision: u32,
+    timestamp: SystemTime,
+    operations: Vec<Value>,
+) -> Result<Vec<u8>> {
     crate::protocol::operations::ensure_within(operations.len())?;
     let mut envelope = Dictionary::new();
     envelope.insert("revision".into(), revision.into());
@@ -257,10 +261,10 @@ fn envelope(revision: u32, timestamp: SystemTime, operations: Vec<Value>) -> Res
     Ok(bytes)
 }
 
-struct CatalogIdentity {
-    database: u64,
-    primary_container: u64,
-    anchor: u32,
+pub(super) struct CatalogIdentity {
+    pub(super) database: u64,
+    pub(super) primary_container: u64,
+    pub(super) anchor: u32,
 }
 enum Mutation<'a> {
     Title { title: &'a str, sort_name: &'a str },

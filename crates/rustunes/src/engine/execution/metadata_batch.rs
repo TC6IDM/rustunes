@@ -8,6 +8,10 @@
 //! (`verification::metadata_edit_sql`) and every audio file must be unchanged.
 //! A session that provably did not apply becomes NotApplied; anything else
 //! stays Started for `settle`. Nothing is ever resent.
+//!
+//! A batch can also write one playlist (`execution::playlist`): it is sent and
+//! journaled the same way and settled against its own model
+//! (`removal::verify_playlist_write`).
 use anyhow::{Context, Result, ensure};
 use serde_json::json;
 use std::{
@@ -18,7 +22,10 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use music_protocol::catalogue::metadata_edit::{self, Envelope, TrackUpdate};
+use music_protocol::catalogue::{
+    metadata_edit::{self, Envelope, TrackUpdate},
+    playlist_edit, removal,
+};
 
 use crate::{
     engine::execution::device,
@@ -140,35 +147,82 @@ pub(crate) async fn run(
             && envelope.primary_container_pid == current.catalog.primary_container_pid(),
         "the edit operation was not planned against this state"
     );
+    submit(
+        journal,
+        identity,
+        before,
+        &planned.operation,
+        Targets::Tracks(planned.updates.iter().map(|u| u.sync_id).collect()),
+        coordination,
+        host_name,
+        control,
+    )
+    .await
+}
+
+/// What a batch's session names: the tracks it edits, or the one playlist it
+/// writes (`execution::playlist`). The journal holds either as the batch's
+/// targets; the operation itself says which it is.
+pub(crate) enum Targets {
+    Tracks(Vec<u64>),
+    Playlist(u64),
+}
+
+/// Prepare, send and settle `operation`, which the caller planned on exactly
+/// `before`. Errors before Started cancel the Prepared batch.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn submit(
+    journal: &mut Journal,
+    identity: &Identity,
+    before: &Before,
+    operation: &[u8],
+    targets: Targets,
+    coordination: Option<CoordinationId>,
+    host_name: &str,
+    control: &Control,
+) -> Result<Settled> {
+    control.check()?;
+    ensure!(
+        journal.outstanding_metadata_batch()?.is_none(),
+        "an earlier metadata batch is not finished; nothing was sent; running the same command again finishes it, or says how"
+    );
+    let current = &before.current;
+    let base_anchor = before.anchor();
     let evidence = &before.directory;
-    let tracks: Vec<u64> = planned.updates.iter().map(|u| u.sync_id).collect();
+    let (key, tracks, requests) = match targets {
+        Targets::Tracks(tracks) => {
+            let first = *tracks.first().context("the edit names no track")?;
+            ("tracks", tracks, removal_batch::Requests::Refuse(first))
+        }
+        Targets::Playlist(playlist) => ("playlists", vec![playlist], removal_batch::Requests::None),
+    };
     let input = serde_json::to_vec_pretty(&json!({
         "schema":"rustunes.metadata-batch-input",
         "base_anchor":base_anchor,
-        "operation_sha256":hex(&sha(&planned.operation)),
+        "operation_sha256":hex(&sha(operation)),
         "before_index_sha256":hex(&before.snapshot.index_receipt_sha256),
         "before_current_sha256":hex(&current.receipt_sha256),
         "host_name":host_name,
-        "tracks":tracks.iter().map(|t| format!("{t:016x}")).collect::<Vec<_>>(),
+        key:tracks.iter().map(|t| format!("{t:016x}")).collect::<Vec<_>>(),
     }))?;
     durable_write(evidence, "input.json", &input)?;
-    durable_write(evidence, "operation.plist", &planned.operation)?;
+    durable_write(evidence, "operation.plist", operation)?;
     let input_sha = sha(&input);
     let id = journal.prepare_metadata_batch(&MetadataIntent {
         coordination,
-        operation: planned.operation.clone(),
+        operation: operation.to_vec(),
         base_anchor,
         before_current: current.receipt_sha256,
         before_index: before.snapshot.index_receipt_sha256,
         input_receipt: input_sha,
         evidence: evidence.clone(),
-        tracks: tracks.clone(),
+        tracks,
     })?;
     let send = evidence.join("send");
     let wire = match removal_batch::send_metadata_only(
         before,
-        &planned.operation,
-        removal_batch::Requests::Refuse(tracks[0]),
+        operation,
+        requests,
         input_sha,
         host_name,
         &send,
@@ -258,6 +312,11 @@ pub(crate) async fn settle(
         durable_write(&run, "sql-delta.json", &serde_json::to_vec(&delta)?)?;
     }
     files_unchanged(&before, &after)?;
+    // The operation says what the batch writes: tracks' fields, or a playlist.
+    let playlist = playlist_edit::is_playlist_write(&batch.operation)
+        .then(|| playlist_edit::decode(&batch.operation))
+        .transpose()?
+        .map(|decoded| decoded.write);
     let anchor = after.catalog.persisted_media_anchor();
     let targets: BTreeSet<u64> = batch.tracks.iter().copied().collect();
     if anchor == batch.base_anchor {
@@ -270,6 +329,18 @@ pub(crate) async fn settle(
                 .collect()
         };
         window.check(|window| {
+            if let Some(write) = &playlist {
+                ensure!(
+                    removal::playlist_write_not_applied(
+                        &before_sql.tables,
+                        &after_sql.tables,
+                        write
+                    )?,
+                    "the anchor did not move but the playlist changed; batch {} stays Started",
+                    batch.id.as_i64()
+                );
+                return Ok(());
+            }
             ensure!(
                 targets_unchanged(&kept(&before), &kept(&after), window),
                 "the anchor did not move but a target changed; batch {} stays Started",
@@ -308,27 +379,50 @@ pub(crate) async fn settle(
         });
     }
     let (receipt, taken) = window
-        .check(|window| match window {
-            Window::SameRun => metadata_edit_sql::verify(
-                &before_sql.tables,
-                &after_sql.tables,
-                &batch.operation,
-                batch.base_anchor,
-            ),
-            Window::LaterRun => metadata_edit_sql::verify_later(
-                &before_sql.tables,
-                &after_sql.tables,
-                &batch.operation,
-                batch.base_anchor,
-            ),
+        .check(|window| {
+            let (before, after) = (&before_sql.tables, &after_sql.tables);
+            if let Some(write) = &playlist {
+                // A later run: the phone may have been played since.
+                let between_runs =
+                    |expected: &mut removal::Tables, observed: &removal::Tables, floor: i64| {
+                        between_runs::absorb_above(expected, observed, &budget, floor)
+                    };
+                let receipt = removal::verify_playlist_write(
+                    before,
+                    after,
+                    write,
+                    batch.base_anchor,
+                    match window {
+                        Window::SameRun => None,
+                        Window::LaterRun => Some(&between_runs),
+                    },
+                )?;
+                return Ok((serde_json::to_value(receipt)?, 1));
+            }
+            let receipt = match window {
+                Window::SameRun => metadata_edit_sql::verify(
+                    before,
+                    after,
+                    &batch.operation,
+                    batch.base_anchor,
+                ),
+                Window::LaterRun => metadata_edit_sql::verify_later(
+                    before,
+                    after,
+                    &batch.operation,
+                    batch.base_anchor,
+                ),
+            }?;
+            Ok((serde_json::to_value(&receipt)?, receipt.updated()))
         })
         .with_context(|| {
-        format!(
-            "the phone's catalogue is not the modelled edit; batch {} stays Started and {} keeps the delta",
-            batch.id.as_i64(),
-            run.display()
-        )
-    })?;
+            format!(
+                "the phone's catalogue is not the modelled edit; batch {} stays Started and {} keeps the delta",
+                batch.id.as_i64(),
+                run.display()
+            )
+        })?;
+    let (receipt, updated) = receipt;
     let mut verification = json!({
         "schema":"rustunes.metadata-batch-verification","batch":batch.id.as_i64(),
         "base_anchor":batch.base_anchor,"verified_anchor":anchor,
@@ -347,7 +441,7 @@ pub(crate) async fn settle(
         batch: batch.id,
         state: MetadataBatchState::Verified,
         evidence: run,
-        updated: receipt.updated(),
+        updated,
     })
 }
 

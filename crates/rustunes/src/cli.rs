@@ -11,6 +11,7 @@ pub(crate) mod library_view;
 mod logging;
 mod machine;
 mod metadata_set;
+mod playlist;
 mod progress;
 mod pull;
 mod recovery;
@@ -227,6 +228,11 @@ enum Command {
     Metadata {
         #[command(subcommand)]
         action: MetadataCommand,
+    },
+    /// Show the phone's playlists, make one, or change one a computer put there.
+    Playlist {
+        #[command(subcommand)]
+        action: playlist::PlaylistCommand,
     },
     /// Remove absent tracks inserted by this tool for the exact source directory.
     Prune {
@@ -912,6 +918,7 @@ fn run_state(command: &Command) -> Option<PathBuf> {
         | Command::Metadata {
             action: MetadataCommand::Set { state_dir, .. },
         } => state_dir.clone(),
+        Command::Playlist { action } => action.state_dir().map(std::path::Path::to_path_buf),
         Command::Prune { options, .. }
         | Command::Delete { options, .. }
         | Command::Clear { options } => options.state_dir().map(std::path::Path::to_path_buf),
@@ -1043,6 +1050,9 @@ fn flac_to_alac_replaced(
 
 /// Commands that open phone services; the rest work from local files.
 fn reaches_phone(command: &Command) -> bool {
+    if let Command::Playlist { action } = command {
+        return action.reaches_phone();
+    }
     matches!(
         command,
         Command::Metadata {
@@ -1684,6 +1694,11 @@ async fn dispatch(
                 yes,
             };
             if !engine.scope(metadata_set::run(request, engine)).await? {
+                return Ok(ExitCode::from(3));
+            }
+        }
+        Command::Playlist { action } => {
+            if !engine.scope(playlist::run(action, engine)).await? {
                 return Ok(ExitCode::from(3));
             }
         }
