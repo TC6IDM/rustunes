@@ -228,7 +228,8 @@ fn leave_socket_file(path: &Path) {
         fd::{AsRawFd, FromRawFd, OwnedFd},
         unix::ffi::OsStrExt,
     };
-    let socket = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
+    // Without SOCK_CLOEXEC, which macOS has not: a child that inherits it cannot listen either
+    let socket = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) };
     assert!(socket >= 0, "{}", std::io::Error::last_os_error());
     // Closes the descriptor when dropped; the socket file stays.
     let socket = unsafe { OwnedFd::from_raw_fd(socket) };

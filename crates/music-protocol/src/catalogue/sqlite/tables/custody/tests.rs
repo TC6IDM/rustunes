@@ -307,10 +307,8 @@ fn held_namespace_refuses_aliases_extra_entries_and_substituted_roots() {
 // a peer same-inode fd in the parent would release its SHM DMS lock.
 fn parent_holds_dms(fd: i32) -> bool {
     let mut pipe = [0; 2];
-    assert_eq!(
-        unsafe { libc::pipe2(pipe.as_mut_ptr(), libc::O_CLOEXEC) },
-        0
-    );
+    // macOS has no pipe2. The child never execs, so nothing inherits these
+    assert_eq!(unsafe { libc::pipe(pipe.as_mut_ptr()) }, 0);
     let parent_pid = unsafe { libc::getpid() };
     let pid = unsafe { libc::fork() };
     if pid < 0 {
